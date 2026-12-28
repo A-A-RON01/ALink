@@ -6,7 +6,7 @@
 
 跨设备统一控制平台：**一台 Win/macOS/Linux 电脑 → 控制 Win/macOS/Linux 电脑 + Android/iOS 手机**，覆盖有网、远程、离线直连，提供 **GUI 图形界面**、**AI MCP 无界面** 与 **`omnilink-cli` 命令行**三种前端，共用同一套 `CapabilityKernel`（能力不分叉）。
 
-当前版本 0.2.0，仓库地址 <https://github.com/A-A-RON01/OmniLink>。**已提供 Windows x64 独立 exe（`dist/`），Linux 与 macOS 需在各自系统上打包运行。** 详细设计见 `docs/技术方案.md`、`docs/MCP工具与权限设计.md`，逐项需求对照见 `docs/需求核对清单.md`，安全审计见 `docs/安全审计与功能说明.md`。
+当前版本 0.2.0，仓库地址 <https://github.com/A-A-RON01/ALINK>。**已提供 Windows x64 独立 exe（`dist/`），Linux 与 macOS 需在各自系统上打包运行。** 详细设计见 `docs/技术方案.md`、`docs/MCP工具与权限设计.md`，逐项需求对照见 `docs/需求核对清单.md`，安全审计见 `docs/安全审计与功能说明.md`。
 
 ### 平台交付形态
 
