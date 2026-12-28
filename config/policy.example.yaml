@@ -1,0 +1,57 @@
+# OmniLink policy configuration (docs/MCP工具与权限设计.md §3)
+policy:
+  default_level: supervised          # readonly | supervised | autonomous
+  capabilities:
+    capture_screen: allow
+    get_ui_tree: allow
+    ocr: allow
+    click: allow
+    type_text: allow
+    key: allow
+    hotkey: allow
+    exec_command: require_approval
+    fs_write: require_approval
+    fs_delete: deny                   # set fs_delete_mode: approval to allow human-approved deletion
+    power.*: require_approval
+  permissions:                       # fine-grained independent switches (技术方案 §7)
+    view: true
+    input: true
+    clipboard: true
+    file: true
+    audio: false
+    shell: true
+    power: true
+  fs_delete_mode: deny                # deny | approval
+  fs_roots: []                        # empty = no path sandbox
+  exec_allowlist:                     # autonomous mode only
+    - "git status"
+    - "git log --oneline -n *"
+    - "systemctl status *"
+    - "Get-Process *"
+  exec_deny_patterns:
+    - "rm -rf *"
+    - "rm -rf /*"
+    - "format *"
+    - "del /S /Q *"
+    - "*\\.ssh\\*"
+    - "*credentials*"
+    - "*id_rsa*"
+    - "*shadow*"
+  env_allowlist:
+    - "PATH"
+    - "HOME"
+    - "USER"
+    - "TEMP"
+    - "TMP"
+    - "LANG"
+    - "SYSTEMROOT"
+  limits:
+    max_output_bytes: 65536
+    max_timeout_ms: 120000
+    max_concurrent_calls: 4
+    approval_ttl_sec: 180
+  audit:
+    log_file: "~/.omnilink/audit.jsonl"
+    power_log_file: "~/.omnilink/power_audit.jsonl"
+    redact: true
+    retention_days: 180

@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omnilink"
+version = "0.2.0"
+description = "Unified cross-device remote control platform with GUI and AI MCP modes"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "LicenseRef-MITNC-1.1"
+license-files = ["LICENSE"]
+authors = [{ name = "A-A-RON01" }]
+keywords = ["remote-control", "mcp", "agent", "automation", "adb", "wol"]
+dependencies = [
+    "mcp>=2.0",
+    "pillow>=10.0",
+    "psutil>=5.9",
+    "pyyaml>=6.0",
+    "cryptography>=42.0",
+    "rapidocr-onnxruntime>=1.2",
+]
+
+[project.urls]
+Homepage = "https://github.com/A-A-RON01/OmniLink"
+Repository = "https://github.com/A-A-RON01/OmniLink"
+Issues = "https://github.com/A-A-RON01/OmniLink/issues"
+
+[project.optional-dependencies]
+windows = ["uiautomation>=2.0", "pywin32>=306"]
+linux = ["mss>=9.0", "pyatspi>=2.46"]
+macos = ["pyobjc-framework-Quartz>=10.0", "pyobjc-framework-ApplicationServices>=10.0"]
+ocr = ["pytesseract>=0.3"]
+wayland = ["python-uinput>=0.11"]
+all = [
+    "uiautomation>=2.0; sys_platform=='win32'",
+    "pywin32>=306; sys_platform=='win32'",
+    "mss>=9.0; sys_platform=='linux'",
+    "pyatspi>=2.46; sys_platform=='linux'",
+    "python-uinput>=0.11; sys_platform=='linux'",
+    "pyobjc-framework-Quartz>=10.0; sys_platform=='darwin'",
+    "pyobjc-framework-ApplicationServices>=10.0; sys_platform=='darwin'",
+    "pytesseract>=0.3",
+]
+
+[project.scripts]
+omnilink-mcp = "omnilink.mcp_server:main"
+omnilink-gui = "omnilink.gui:main"
+omnilink-cli = "omnilink.cli:main"
+omnilink-agent = "omnilink.agent:main"
+omnilink-wake-relay = "apps.wake_relay.server:main"
+
+[tool.setuptools.packages.find]
+include = ["omnilink*", "apps*"]
