@@ -32,3 +32,6 @@ Thumbs.db
 .workbuddy/
 FINAL_DELIVERY.md
 start-gui.cmd
+
+# Local temporary GitHub token (never commit)
+.gh_token
