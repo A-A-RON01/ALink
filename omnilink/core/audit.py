@@ -33,11 +33,23 @@ def redact(text: str) -> str:
     return out
 
 
+_SECRET_KEY_NAMES = frozenset({"pin", "pairing_pin", "approval_token", "http_token", "channel_token"})
+
+
+def _is_secret_key(key: Any) -> bool:
+    if not isinstance(key, str):
+        return False
+    lowered = key.lower()
+    if lowered in _SECRET_KEY_NAMES or lowered.endswith("_pin") or lowered.endswith("_token"):
+        return True
+    return any(word in lowered for word in ("secret", "password", "passwd", "api_key", "apikey", "authorization"))
+
+
 def redact_value(value: Any) -> Any:
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, dict):
-        return {k: redact_value(v) for k, v in value.items()}
+        return {k: "[REDACTED]" if _is_secret_key(k) else redact_value(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [redact_value(v) for v in value]
     return value

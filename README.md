@@ -76,10 +76,13 @@ GUI 已打包为独立 exe，无需 Python：
 .\dist\OmniLinkGUI.exe
 ```
 
-- 设备列表与详情（链路 / 延迟 / 电量 / 权限 / 能力）、实时截图预览、点击预览即注入真实 OS 鼠标点击
+- **设备与链式拓扑树**：按父子层级展示本地/局域网/USB/链式下游设备（在线离线着色、搜索筛选、链式深度 1–5 可调），右侧显示设备 ID / 链路 / 地址 / 延迟 / 能力 / 权限；按设备 ID 选中，不会因刷新顺序变化而错位
+- **画面与输入**：实时截图预览（预览上点击即注入真实 OS 鼠标点击，支持左键/右键/双击/仅移动、实时坐标换算）、OCR、窗口列表、UI 树、文字输入与快捷键
+- **快捷操作**：受策略约束的命令执行与输出、剪贴板读写、文件列出/读取、WoL 唤醒与重启/关机/休眠/取消排程
+- **审批中心**：与 MCP / CLI 共享 `~/.omnilink/pending_approvals.json` 待审批队列，显示工具、设备、摘要与剩余有效期，支持单选/多选批准、拒绝、全部拒绝；令牌默认读取本机 `~/.omnilink/approval_token`
+- **PIN 配对**：生成一次性配对码，或填写被控端 Agent URL / `pairing_token` / PIN 完成配对并直接刷新设备列表
 - 顶部 AI 状态条：**AI 空闲 / AI 控制中 / 已暂停 / 已被人工终止**；按钮 **暂停 MCP / 恢复 MCP / 终止 MCP**（与 MCP 进程共享状态）
-- **AI 实时操作流水**：每秒刷新审计日志中最近的操作（工具、目标、结果、耗时）
-- 待审批项对话框（输入本地审批令牌后批准/拒绝）、WoL 唤醒、OCR、引擎检测、策略切换
+- **审计流水**页：支持按「全部 / 需审批 / 失败 / 危险操作」筛选；耗时操作全部在后台线程执行，结果经主线程队列渲染
 
 ### 模式 B：MCP 无界面（AI 完全控制）
 
@@ -212,7 +215,7 @@ $env:OMNILINK_RELAY_TOKEN = "relay-secret"; .\dist\omnilink-wake-relay.exe
   - `dev-B`：被控电脑 B 本身
   - `dev-B/android-<serial>`：B 的 USB 安卓手机
   - `dev-C` 为 B 的下游 Agent 时：`dev-B/dev-C`、`dev-B/dev-C/android-<serial>`
-- **层级字段**：`list_devices` 中下游设备带 `parent_id`（紧邻上游的完整 ID）与 `chained: true`；`list_topology`（CLI：`omnilink-cli topology`）返回树形结构；GUI 设备列表用缩进 `↳` 展示层级。下游设备条目是**临时镜像**（不落盘，不保存下游 Agent 的凭据），由上游 Agent 拥有发现权，重新刷新会增删对齐
+- **层级字段**：`list_devices` 中下游设备带 `parent_id`（紧邻上游的完整 ID）与 `chained: true`；`list_topology`（CLI：`omnilink-cli topology`）返回树形结构；GUI 以真实父子树形 `Treeview` 展示层级（可直接折叠/展开、按 ID 选中）。下游设备条目是**临时镜像**（不落盘，不保存下游 Agent 的凭据），由上游 Agent 拥有发现权，重新刷新会增删对齐
 - **透明控制**：对任意链式设备直接用完整 `device_id` 调用全部工具（截图、点击、输入、ADB/CoreDevice 工具、`device_status` 等），主控端按路径 `A → B → C → 手机` 逐跳转发；`device_status` 也支持递归获取下游真实信息
 - **安全**：每一跳都会执行本机日志、自己的策略与权限（如 B 设为 `readonly` 时，即使主控端允许，对 B 手机的点击也会被 B 拒绝为 `policy_denied`）；下游 Agent 的 `agent_url`/令牌不会暴露或复制到主控端，下游调用只能经已配对的上游转发；远端调用方在任意一跳都无法调用 `pair_device / set_policy / register_device / launch_engine` 等控制端专属工具（返回 `permission_denied`）；单条路径超过 6 段返回 `chain_too_deep`，上游缺失返回 `chain_broken`，同步有 256 台子设备上限并针对自引用/环做了防护
 - **配置下游**：链式配对关系由中间电脑本地持有（例如在 B 上运行 Agent 并用 `omnilink-cli pair` 配对 C，或接入 B 的 USB 手机）；主控端 A 只需 `refresh_devices` 即可看到整条链
@@ -231,8 +234,9 @@ $env:OMNILINK_RELAY_TOKEN = "relay-secret"; .\dist\omnilink-wake-relay.exe
 
 ```bash
 python -m pytest tests -q
-# 47 passed: 核心策略 / 全部能力 / YAML 策略与设备身份 / 跨设备 Agent RPC /
-# 链式管理与多跳路由 / MRTR+HMAC / Wake Relay / ADB 与 CoreDevice 适配 / HTTP 安全基线 / CLI 冒烟 / MCP stdio e2e
+# 64 passed: 核心策略 / 全部能力 / YAML 策略与设备身份 / 跨设备 Agent RPC /
+# 链式管理与多跳路由 / MRTR+HMAC / Wake Relay / ADB 与 CoreDevice 适配 / HTTP 安全基线 /
+# CLI 冒烟 / MCP stdio e2e / 安全加固回归 / GUI 交互冒烟
 ```
 
 ## 许可证

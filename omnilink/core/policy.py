@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
 import json
+import os
 import re
 import secrets
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -106,7 +109,11 @@ DEFAULT_ENV_ALLOWLIST = [
 SENSITIVE_BASENAMES = frozenset({
     "approval_token", "http_token", "identity.pem", "agent_pairing.json",
     "devices.json", "control_state.json", "agent_control_state.json",
+    "pending_approvals.json", "agent_pending_approvals.json",
 })
+PENDING_APPROVALS_FILE = Path(os.environ.get("OMNILINK_PENDING_FILE") or (
+    Path.home() / ".omnilink" / "pending_approvals.json"
+))
 
 
 def _normalize_command(command: str) -> str:
@@ -279,10 +286,18 @@ class PolicyConfig:
 
     @staticmethod
     def command_touches_protected(command: str) -> bool:
-        """Block shell/argv invocations that reference controller secrets."""
-        base = str(protected_dir()).lower().replace("/", "\\")
-        lowered = command.lower().replace("/", "\\")
-        if base in lowered:
+        """Block shell/argv invocations that reference controller secrets.
+
+        Check both POSIX and Windows separators so the guard works on every host,
+        not only when the protected directory itself uses backslashes.
+        """
+        base = str(protected_dir()).lower()
+        lowered = command.lower()
+        variants = {
+            base, base.replace("/", "\\"), base.replace("\\", "/"),
+            "~/.omnilink", "~\\.omnilink", ".omnilink/", ".omnilink\\",
+        }
+        if any(v in lowered for v in variants):
             return True
         return any(name in lowered for name in SENSITIVE_BASENAMES)
 
@@ -312,13 +327,137 @@ def action_signature(tool: str, device_id: str, arguments: dict[str, Any]) -> st
 
 
 class PolicyEngine:
-    def __init__(self, config: PolicyConfig | None = None, approval_token: str | None = None) -> None:
+    _SHARED_LOCK = threading.Lock()
+
+    def __init__(
+        self, config: PolicyConfig | None = None, approval_token: str | None = None,
+        pending_file: str | Path | None = None,
+    ) -> None:
         self.config = config or PolicyConfig()
         # Human-held token; never exposed through MCP tools.
         self.approval_token = approval_token or secrets.token_urlsafe(32)
         self.pending: dict[str, PendingApproval] = {}
         # Approved action signatures allow a single retry of the exact same action.
         self.approved: dict[str, float] = {}
+        # Shared approval queue in the protected ~/.omnilink directory so GUI/CLI
+        # humans can approve actions requested by an MCP server in another process.
+        self.pending_file = Path(pending_file) if pending_file is not None else PENDING_APPROVALS_FILE
+
+    @contextlib.contextmanager
+    def _shared_lock(self):
+        """Best-effort cross-process advisory lock; atomic replace still protects readers."""
+        lock_path = self.pending_file.with_name(self.pending_file.name + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path),
+                     os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
+        locked = False
+        try:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            except OSError:
+                # Lock acquisition failed (e.g. unsupported filesystem); atomic
+                # write still avoids torn reads, so continue with the in-process lock.
+                pass
+            yield
+        finally:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+
+    def _read_shared(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.pending_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {"pending": data.get("pending") or {}, "approved": data.get("approved") or {}}
+        except (OSError, ValueError):
+            pass
+        return {"pending": {}, "approved": {}}
+
+    def _write_shared_unlocked(self, data: dict[str, Any]) -> None:
+        self.pending_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.pending_file.with_name(
+            f"{self.pending_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        payload = json.dumps(data, ensure_ascii=False)
+        try:
+            tmp.write_text(payload, encoding="utf-8")
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, self.pending_file)
+                    return
+                except PermissionError:
+                    if attempt == 4:
+                        break
+                    time.sleep(0.02)
+            self.pending_file.write_text(payload, encoding="utf-8")
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _write_shared(self, data: dict[str, Any]) -> None:
+        with self._SHARED_LOCK, self._shared_lock():
+            self._write_shared_unlocked(data)
+
+    def _mutate_shared(self, apply) -> Any:
+        """Read-modify-write under both in-process and cross-process locks."""
+        with self._SHARED_LOCK, self._shared_lock():
+            data = self._read_shared()
+            result = apply(data)
+            self._write_shared_unlocked(data)
+            return result
+
+    def _sync_shared(self) -> dict[str, Any]:
+        """Refresh from the shared file; it is authoritative for one-time approvals."""
+        data = self._read_shared()
+        now = time.time()
+        valid: dict[str, float] = {}
+        for sig, exp in (data.get("approved") or {}).items():
+            try:
+                value = float(exp)
+                if value > now:
+                    valid[str(sig)] = value
+            except (TypeError, ValueError):
+                continue
+        # Replacing (rather than merging) ensures an approval consumed in another
+        # process cannot be replayed from this process's stale cache.
+        self.approved = valid
+        return data
+
+    def pending_approvals(self) -> list[PendingApproval]:
+        """Live, non-expired approvals visible to GUI and CLI in any process."""
+        data = self._read_shared()
+        now = time.time()
+        out: list[PendingApproval] = []
+        for aid, raw in list(data["pending"].items()):
+            try:
+                if float(raw.get("expires_at", 0)) <= now:
+                    continue
+                out.append(PendingApproval(
+                    approval_id=str(raw["approval_id"]), tool=str(raw["tool"]),
+                    device_id=str(raw["device_id"]), summary=str(raw.get("summary", "")),
+                    signature=str(raw["signature"]), expires_at=float(raw["expires_at"]),
+                ))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return sorted(out, key=lambda p: p.expires_at)
 
     def evaluate(self, tool: str, device_id: str, arguments: dict[str, Any]) -> tuple[str, str, Risk]:
         """Compatibility 3-tuple interface: (decision, reason, risk)."""
@@ -333,6 +472,7 @@ class PolicyEngine:
         device_capabilities: Any = None,
         device_permissions: Any = None,
     ) -> PolicyDecision:
+        self._sync_shared()
         risk = TOOL_RISK.get(tool, Risk.WRITE)
         # batch risk = highest risk among its steps (MCP §2.5).
         if tool == "batch":
@@ -341,10 +481,15 @@ class PolicyEngine:
             if step_risks:
                 risk = max(step_risks, key=lambda r: {"read": 0, "write": 1, "dangerous": 2}[r.value])
         sig = action_signature(tool, device_id, arguments)
+        # A prior human approval only waives the approval prompt for the exact same
+        # action; it must never bypass a subsequent policy downgrade, permission
+        # switch, deny pattern or path sandbox.
+        previously_approved = False
         if sig in self.approved:
             if time.time() <= self.approved[sig]:
-                return PolicyDecision("allow", "previously approved by human", risk)
-            self.approved.pop(sig, None)
+                previously_approved = True
+            else:
+                self.approved.pop(sig, None)
 
         # Device capability declaration & per-device permissions (技术方案 6.7 / §7).
         cap_name = TOOL_CAPABILITY.get(tool)
@@ -390,6 +535,10 @@ class PolicyEngine:
                     return PolicyDecision("deny", reason, risk, "policy_denied")
         # Power operations always require a second confirmation, even under `autonomous`
         # or an explicit `capabilities.shutdown: allow` (MCP §2.5 / 技术方案 §5.3).
+        if previously_approved:
+            # One-time approval for the exact action, still subject to every
+            # deny check above (readonly, permissions, deny patterns, path sandbox).
+            return PolicyDecision("allow", "previously approved by human", risk)
         if tool in ("shutdown", "reboot", "sleep"):
             return PolicyDecision("approval_required", "power operations always require secondary confirmation", risk)
         if override == "require_approval":
@@ -410,30 +559,73 @@ class PolicyEngine:
             signature=signature,
             expires_at=time.time() + self.config.approval_ttl_sec,
         )
+        def apply(data: dict[str, Any]) -> None:
+            now = time.time()
+            for aid, raw in list(data["pending"].items()):
+                try:
+                    if float(raw.get("expires_at", 0)) <= now:
+                        data["pending"].pop(aid, None)
+                except (TypeError, ValueError):
+                    data["pending"].pop(aid, None)
+            data["pending"][approval_id] = {
+                "approval_id": approval_id, "tool": tool, "device_id": device_id,
+                "summary": summary, "signature": signature, "expires_at": item.expires_at,
+            }
+        self._mutate_shared(apply)
         self.pending[approval_id] = item
         return item
 
     def resolve_approval(self, approval_id: str, decision: str, token: str) -> tuple[bool, str]:
         if not secrets.compare_digest(token, self.approval_token):
             return False, "invalid approval token"
-        item = self.pending.get(approval_id)
-        if not item:
-            return False, "unknown approval_id"
-        if time.time() > item.expires_at:
-            self.pending.pop(approval_id, None)
-            return False, "approval expired"
         if decision not in ("approve", "deny"):
             return False, "decision must be approve or deny"
-        item.decision = decision
-        self.pending.pop(approval_id, None)
-        if decision == "approve":
-            # One-time approval for the exact action; consumed on first successful retry.
-            self.approved[item.signature] = time.time() + 60
-        return True, decision
+        outcome: list[str] = []
+
+        def apply(data: dict[str, Any]) -> None:
+            pend = data["pending"]
+            raw = pend.get(approval_id)
+            if raw is None and approval_id in self.pending:
+                item = self.pending[approval_id]
+                raw = {
+                    "approval_id": item.approval_id, "tool": item.tool, "device_id": item.device_id,
+                    "summary": item.summary, "signature": item.signature, "expires_at": item.expires_at,
+                }
+                pend[approval_id] = raw
+            if not isinstance(raw, dict):
+                outcome.append("unknown approval_id")
+                return
+            try:
+                expires_at = float(raw.get("expires_at", 0))
+            except (TypeError, ValueError):
+                expires_at = 0.0
+            if time.time() > expires_at:
+                pend.pop(approval_id, None)
+                outcome.append("approval expired")
+                return
+            pend.pop(approval_id, None)
+            if decision == "approve":
+                # One-time approval for the exact action; consumed on first successful retry.
+                exp = time.time() + 60
+                data["approved"][str(raw["signature"])] = exp
+                self.approved[str(raw["signature"])] = exp
+            outcome.append(decision)
+
+        self._mutate_shared(apply)
+        msg = outcome[0] if outcome else "unknown approval_id"
+        if msg == decision:
+            self.pending.pop(approval_id, None)
+            return True, msg
+        return False, msg
 
     def approve_signature(self, tool: str, device_id: str, arguments: dict[str, Any]) -> None:
         """Used by MRTR flow after verified human inputResponses."""
-        self.approved[action_signature(tool, device_id, arguments)] = time.time() + 60
+        sig = action_signature(tool, device_id, arguments)
+        exp = time.time() + 60
+        self.approved[sig] = exp
+        self._mutate_shared(lambda data: data["approved"].__setitem__(sig, exp))
 
     def consume_approval(self, tool: str, device_id: str, arguments: dict[str, Any]) -> None:
-        self.approved.pop(action_signature(tool, device_id, arguments), None)
+        sig = action_signature(tool, device_id, arguments)
+        self.approved.pop(sig, None)
+        self._mutate_shared(lambda data: data["approved"].pop(sig, None))

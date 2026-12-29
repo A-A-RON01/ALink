@@ -158,12 +158,13 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd == "approve":
         from .mcp_server import _load_or_create_token
         token = args.token or _load_or_create_token()
-        kernel = CapabilityKernel()
+        # Share the human approval token with MCP/GUI so cross-process approvals verify.
+        kernel = CapabilityKernel(policy=PolicyEngine(approval_token=_load_or_create_token()))
         ok, msg = kernel.policy.resolve_approval(args.approval_id, args.decision, token)
         return _print({"ok": ok, "approval_id": args.approval_id, "decision": msg})
     if args.cmd == "policy" and args.level:
         from .mcp_server import _load_or_create_token
-        kernel = CapabilityKernel()
+        kernel = CapabilityKernel(policy=PolicyEngine(approval_token=_load_or_create_token()))
         return _print(kernel.set_policy(args.level))
     if args.cmd == "engine":
         kernel = CapabilityKernel()

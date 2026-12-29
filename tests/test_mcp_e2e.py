@@ -44,7 +44,7 @@ async def _run(tmp_home: Path) -> None:
 
             res = await session.call_tool("capture_screen", {"include_image": False, "scale": 0.25})
             cap = json.loads(res.content[0].text)
-            assert cap["ok"] is True and cap["viewport"]["width"] > 0
+            assert cap["ok"] is True and cap["viewport"]["width"] > 0, cap.get("error")
             assert "display_index" in cap["viewport"] and "scale_factor" in cap["viewport"]
 
             # Legacy stdio connection without MRTR: fail-closed.

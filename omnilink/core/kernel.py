@@ -83,11 +83,13 @@ class CapabilityKernel:
         self.sessions: dict[str, Session] = {}
         self.tasks: dict[str, TaskRecord] = {}
         self.default_device: str | None = None
-        # Set by the agent runtime so chain discovery can avoid registering itself via a peer.
+        # Set by the agent runtime to its identity id; the controller uses its local id.
+        # Both are compared during chain discovery/routing to prevent loops.
         self.self_identity_id: str | None = None
         self._cancel_events: dict[str, threading.Event] = {}
         self._semaphore = threading.BoundedSemaphore(max(1, cfg.max_concurrent_calls))
         self._register_local()
+        self.self_identity_id = self.local_device_id
         self._load_registered_devices()
         self.audit_path = self.audit.path
 
@@ -186,7 +188,7 @@ class CapabilityKernel:
         roots = [
             d for d in list(self.devices.values())
             if d.agent_url and not d.parent_id and "/" not in d.id
-            and d.id != self.self_identity_id and not d.metadata.get("chained")
+            and d.id not in self._self_ids() and not d.metadata.get("chained")
         ]
         rpc_timeout = max(3.0, min(15.0, timeout_ms / 1000.0 * max_depth + 2.0))
         for root in roots:
@@ -219,6 +221,10 @@ class CapabilityKernel:
             if dev.id.startswith(root_id + "/"):
                 dev.online = False
 
+    def _self_ids(self) -> set[str]:
+        """Identities that must never be mirrored or forwarded as downstream devices."""
+        return {i for i in (self.self_identity_id, self.local_device_id) if i}
+
     def _merge_chained_devices(self, root: Device, items: list[Any]) -> int:
         from .models import LinkKind
 
@@ -237,16 +243,14 @@ class CapabilityKernel:
                 continue
             if raw.get("link") == "local":
                 continue  # the gateway host itself is already represented by `root`
-            if self.self_identity_id and (
-                remote_id == self.self_identity_id or remote_id.startswith(self.self_identity_id + "/")
-            ):
+            if any(remote_id == sid or remote_id.startswith(sid + "/") for sid in self._self_ids()):
                 continue  # cycle guard: never register ourselves below a peer
             full_id = prefix + remote_id
             full_parts = full_id.split("/")
             if len(full_parts) - 1 > MAX_CHAIN_HOPS:
                 continue
-            if root.id in full_parts[1:]:
-                continue  # loop back to the gateway
+            if root.id in full_parts[1:] or len(set(full_parts)) != len(full_parts):
+                continue  # loop back to the gateway or repeated segment
             try:
                 link = LinkKind(str(raw.get("link") or "lan"))
             except ValueError:
@@ -469,6 +473,10 @@ class CapabilityKernel:
             return error_result("chain_broken", f"device {dev.id} is not a chained device")
         if len(parts) - 1 > MAX_CHAIN_HOPS:
             return error_result("chain_too_deep", f"chain depth exceeds {MAX_CHAIN_HOPS} hops")
+        if any(p in (".", "..") for p in parts) or len(set(parts)) != len(parts):
+            return error_result("chain_loop", f"invalid or repeated segment in chain path: {dev.id}")
+        if any(p in self._self_ids() for p in parts[1:]):
+            return error_result("chain_loop", f"chain path loops back to this host: {dev.id}")
         root = self.devices.get(parts[0])
         if root is None or root is dev or root.parent_id or not root.agent_url:
             return error_result("chain_broken", f"upstream gateway agent for {dev.id} is not registered")
@@ -534,7 +542,8 @@ class CapabilityKernel:
         try:
             self._last_audit_id = audit_id
             result = self._execute(tool, dev, args)
-            if decision.decision == "allow" and "previously approved" in decision.reason:
+            if (result.get("ok") and decision.decision == "allow"
+                    and "previously approved" in decision.reason):
                 self.policy.consume_approval(tool, target, args)
             result["device_id"] = target
             result["action"] = result.get("action", tool)
@@ -560,6 +569,34 @@ class CapabilityKernel:
                                       "allow", code, str(exc), started, session_id, task_id)
         finally:
             self._semaphore.release()
+
+    def call_human(self, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Run a human-console controller action with auditing, bypassing AI policy.
+
+        Used by the GUI for policy switching and pairing so the human retains
+        recovery control even under `readonly` or an emergency stop. Only
+        controller-only tools are accepted; AI-facing tools always go through `call`.
+        """
+        if tool not in CONTROLLER_ONLY:
+            return error_result("policy_denied", "call_human only accepts controller-only tools")
+        args = dict(arguments or {})
+        started = time.monotonic()
+        audit_id = new_audit_id()
+        try:
+            result = self._dispatch(tool, None, args)
+        except Exception as exc:
+            result = error_result(type(exc).__name__, str(exc))
+        result.setdefault("device_id", "local")
+        result.setdefault("action", tool)
+        result["audit_id"] = audit_id
+        result["policy"] = self.policy.config.level.value
+        result["duration_ms"] = int((time.monotonic() - started) * 1000)
+        if self.policy.config.redact:
+            result = redact_value(result)
+        self._write_audit(audit_id, "gui-human", "local", tool, args,
+                          TOOL_RISK.get(tool, Risk.WRITE), "allow",
+                          bool(result.get("ok")), summary_of(result), started)
+        return result
 
     def _finish_error(self, audit_id, agent, target, tool, args, risk, decision, code, message,
                       started, session_id=None, task_id=None) -> dict[str, Any]:

@@ -25,7 +25,7 @@ import psutil
 from .core.audit import AuditLog
 from .core.control_state import ControlState
 from .core.identity import DeviceIdentity, PinPairing
-from .core.kernel import CapabilityKernel
+from .core.kernel import MAX_CHAIN_HOPS, CapabilityKernel
 from .core.models import PolicyLevel
 from .core.policy import PolicyConfig, PolicyEngine
 
@@ -52,8 +52,14 @@ class AgentState:
         self.pairing = PinPairing()
         self.expose = expose
         cfg = PolicyConfig.from_yaml(policy_file) if policy_file else PolicyConfig(level=level)
+        # Approval HMAC secret must be independent of the channel token: leaking one
+        # credential must not also let a caller forge approvals or requestStates.
+        self.approval_secret = secrets.token_urlsafe(32)
         self.kernel = CapabilityKernel(
-            policy=PolicyEngine(cfg, approval_token=token or secrets.token_urlsafe(32)),
+            policy=PolicyEngine(
+                cfg, approval_token=self.approval_secret,
+                pending_file=Path.home() / ".omnilink" / "agent_pending_approvals.json",
+            ),
             audit=AuditLog(cfg.audit_log_file, cfg.power_audit_log_file, cfg.retention_days, redact=cfg.redact),
             control_state=ControlState(Path.home() / ".omnilink" / "agent_control_state.json"),
         )
@@ -168,6 +174,10 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                         "channel_token": channel_token, "controller_public_key": data.get("public_key", ""),
                         "paired_at": time.time(),
                     }), encoding="utf-8")
+                    try:
+                        PAIR_FILE.chmod(0o600)
+                    except OSError:
+                        pass
                     return self._json(200, {"ok": True, "channel_token": channel_token,
                                             "agent": state.identity.pairing_payload()})
                 except ValueError as exc:
@@ -191,6 +201,13 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                 if requested is None or requested == "":
                     target = state.local_device_id
                 elif isinstance(requested, str) and len(requested) <= 512:
+                    parts = [p for p in requested.split("/") if p]
+                    if (not parts or any(p in (".", "..") for p in parts)
+                            or len(set(parts)) != len(parts)
+                            or len(parts) - 1 > MAX_CHAIN_HOPS
+                            or any(p in state.kernel._self_ids() for p in parts[1:])):
+                        return self._json(400, {"ok": False, "error": {"code": "chain_loop",
+                                                                        "message": "invalid or looping device_id path"}})
                     target = requested
                 else:
                     return self._json(400, {"ok": False, "error": {"code": "bad_request",

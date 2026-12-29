@@ -153,11 +153,12 @@ def test_audit_retention_and_redaction_flag(tmp_path):
                            tool="exec_command", params=params, risk=Risk.DANGEROUS,
                            policy=PolicyLevel.SUPERVISED, decision="allow", ok=True, summary="test")
 
+    from datetime import datetime, timezone
     log = AuditLog(tmp_path / "audit.jsonl", retention_days=1, redact=False)
     log.append(record("2000-01-01T00:00:00+00:00", {"password": "plain-should-stay"}))
     assert "plain-should-stay" in log.recent(1)[0]["params"]["password"]
     log._last_prune = 0  # force cleanup on next append
-    log.append(record("2026-12-28T12:00:00+00:00", {"password": "new"}))
+    log.append(record(datetime.now(timezone.utc).isoformat(), {"password": "new"}))
     assert len(log.recent(10)) == 1
     assert log.recent(1)[0]["params"]["password"] == "new"
 

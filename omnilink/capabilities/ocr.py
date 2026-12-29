@@ -24,7 +24,12 @@ def ocr(region: dict[str, int] | None = None, language: str = "auto") -> dict[st
     try:
         import numpy as np
         from rapidocr_onnxruntime import RapidOCR
-        engine = RapidOCR()
+        # Default 'min' limit upscales small images up to 16x (e.g. 420x90 -> 3424x736)
+        # and can trigger float64 allocation failures; 'max' caps the long edge instead.
+        try:
+            engine = RapidOCR(det_limit_type="max")
+        except (TypeError, ValueError):
+            engine = RapidOCR()
         raw, _ = engine(np.array(img))
         blocks = []
         for box, text, score in (raw or []):
@@ -41,7 +46,7 @@ def ocr(region: dict[str, int] | None = None, language: str = "auto") -> dict[st
             "language": language, "text": "\n".join(b["text"] for b in blocks),
             "blocks": blocks, "duration_ms": int((time.monotonic() - started) * 1000),
         }
-    except ImportError:
+    except (ImportError, MemoryError):
         pass
 
     try:
