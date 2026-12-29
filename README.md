@@ -32,7 +32,8 @@ PyInstaller 不支持跨操作系统交叉编译，Windows 的 `.exe` 无法在 
 | `dist/omnilink-agent.exe` | 被控端 Agent |
 | `dist/omnilink-wake-relay.exe` | 常开 WoL Relay |
 
-所有 exe 均为 onefile，约 122 MB，Windows x64，内置 Python 3.12 + Tk 8.6 + 全部依赖。**使用这些 exe 不需要 Python。**
+所有 exe 均为 onefile，约 123 MB，Windows x64，内置 Python 3.12 + Tk 8.6 + 全部依赖。**使用这些 exe 不需要 Python。**
+onefile 首次启动需要将内置运行时解压到临时目录（实测 GUI 约 11 秒出现窗口），属正常现象，请勿误判为无响应。
 
 仅在需要重新构建 Windows exe 时才需要 Python 3.12 与 PyInstaller：
 
