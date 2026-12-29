@@ -6,6 +6,7 @@ Reach it over Tailscale/WireGuard from anywhere; never expose to the public inte
 
 from __future__ import annotations
 
+import argparse
 import hmac
 import json
 import os
@@ -21,6 +22,7 @@ from omnilink.capabilities.power import _magic_packet  # noqa: E402
 TOKEN = os.environ.get("OMNILINK_RELAY_TOKEN", "")
 HOST = os.environ.get("OMNILINK_RELAY_HOST", "127.0.0.1")
 PORT = int(os.environ.get("OMNILINK_RELAY_PORT", "8766"))
+MAX_BODY_BYTES = 4096
 
 
 def send_magic_packet(packet: bytes, broadcast: str, port: int) -> None:
@@ -55,7 +57,12 @@ class RelayHandler(BaseHTTPRequestHandler):
             return self._json(401, {"ok": False, "error": "unauthorized"})
         if self.path != "/wake":
             return self._json(404, {"ok": False, "error": "not_found"})
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return self._json(400, {"ok": False, "error": "invalid_content_length"})
+        if length < 0 or length > MAX_BODY_BYTES:
+            return self._json(413, {"ok": False, "error": "payload_too_large"})
         try:
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             mac = body["mac"]
@@ -83,10 +90,22 @@ class RelayHandler(BaseHTTPRequestHandler):
             return self._json(400, {"ok": False, "error": type(exc).__name__, "message": str(exc)})
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    global HOST, PORT, TOKEN
+    parser = argparse.ArgumentParser(description="OmniLink always-on Wake-on-LAN relay")
+    parser.add_argument("--host", default=HOST, help="bind address (default: OMNILINK_RELAY_HOST or 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=PORT, help="bind port (default: OMNILINK_RELAY_PORT or 8766)")
+    parser.add_argument("--token", default=TOKEN, help="Bearer token (default: OMNILINK_RELAY_TOKEN; required for /wake)")
+    args = parser.parse_args(argv)
+    HOST, PORT, TOKEN = args.host, args.port, args.token
     server = ThreadingHTTPServer((HOST, PORT), RelayHandler)
-    print(f"[wake-relay] listening on {HOST}:{PORT} (token={'set' if TOKEN else 'none'})")
-    server.serve_forever()
+    print(f"[wake-relay] listening on {HOST}:{PORT} (token={'set' if TOKEN else 'none'})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":

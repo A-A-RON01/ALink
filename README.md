@@ -143,7 +143,7 @@ MCP 客户端配置（Claude Desktop / Codex / Cursor 等）：
 
 ```powershell
 .\dist\omnilink-agent.exe --port 8767
-$env:OMNILINK_RELAY_TOKEN = "relay-secret"; .\dist\omnilink-wake-relay.exe
+.\dist\omnilink-wake-relay.exe --token "relay-secret" --host 127.0.0.1 --port 8766
 ```
 
 ### 被控端 Agent（跨设备 / 远程控制）
@@ -234,7 +234,7 @@ $env:OMNILINK_RELAY_TOKEN = "relay-secret"; .\dist\omnilink-wake-relay.exe
 
 ```bash
 python -m pytest tests -q
-# 64 passed: 核心策略 / 全部能力 / YAML 策略与设备身份 / 跨设备 Agent RPC /
+# 65 passed: 核心策略 / 全部能力 / YAML 策略与设备身份 / 跨设备 Agent RPC /
 # 链式管理与多跳路由 / MRTR+HMAC / Wake Relay / ADB 与 CoreDevice 适配 / HTTP 安全基线 /
 # CLI 冒烟 / MCP stdio e2e / 安全加固回归 / GUI 交互冒烟
 ```

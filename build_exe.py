@@ -86,7 +86,17 @@ def build(key: str, console_gui: bool = False) -> None:
         name = "OmniLinkGUIDebug"
     cmd += ["--name", name, str(ROOT / script)]
     print(f"[build] {key} -> {output_label(name)}", flush=True)
-    subprocess.check_call(cmd, cwd=str(ROOT))
+    # Antivirus / file-handle contention can make PyInstaller fail transiently
+    # when several onefile builds run back-to-back; retry once before giving up.
+    for attempt in range(2):
+        result = subprocess.run(cmd, cwd=str(ROOT))
+        if result.returncode == 0:
+            return
+        if attempt == 1:
+            raise SystemExit(f"PyInstaller failed for '{key}' (exit {result.returncode})")
+        print(f"[build] '{key}' failed (exit {result.returncode}), retrying once…", flush=True)
+        import time
+        time.sleep(1)
 
 
 def main() -> None:

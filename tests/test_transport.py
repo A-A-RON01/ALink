@@ -254,6 +254,36 @@ def test_wake_relay_http(monkeypatch):
         t.join(timeout=2)
 
 
+def test_wake_relay_cli_and_body_bounds(monkeypatch):
+    import apps.wake_relay.server as relay
+    import urllib.request
+    import urllib.error
+
+    monkeypatch.setattr(relay, "TOKEN", "relay-secret")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), relay.RelayHandler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/wake"
+        req = urllib.request.Request(url, data=b"x" * 5000,
+                                     headers={"Authorization": "Bearer relay-secret", "Content-Type": "application/json"})
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc.value.code == 413
+        req = urllib.request.Request(url, data=b'{"mac":"AA:BB:CC:DD:EE:FF"}',
+                                     headers={"Authorization": "Bearer relay-secret", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=2)
+
+    with pytest.raises(SystemExit) as exc:
+        relay.main(["--help"])
+    assert exc.value.code == 0
+
+
 def test_android_adb_adapter(monkeypatch):
     calls = []
     def fake_run(serial, args, timeout=20, binary=False):
