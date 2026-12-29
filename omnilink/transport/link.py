@@ -57,13 +57,24 @@ def _auth_headers(dev: Device, body: bytes = b"") -> dict[str, str]:
     return headers
 
 
+def open_direct(req: urllib.request.Request, timeout: float) -> Any:
+    """Open a request to an agent without going through any proxy.
+
+    ``urllib`` inherits HTTP(S)_PROXY and, on Windows, the system (registry) proxy.
+    A desktop proxy such as Clash would then receive LAN agent traffic together with
+    the Bearer token, or simply fail to reach 192.168.x.x / link-local peers.
+    """
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(req, timeout=timeout)
+
+
 def probe_agent(dev: Device, timeout_sec: float = 2.0) -> dict[str, Any]:
     if not dev.agent_url:
         return {"ok": False, "error": {"code": "no_agent", "message": "device has no agent_url"}}
     started = time.monotonic()
     try:
         req = urllib.request.Request(dev.agent_url.rstrip("/") + "/health", headers=_auth_headers(dev))
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with open_direct(req, timeout_sec) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         latency_ms = round((time.monotonic() - started) * 1000, 2)
         return {"ok": True, "latency_ms": latency_ms, "host": data.get("host", {}),
@@ -90,7 +101,7 @@ def execute_on_agent(
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(dev.agent_url.rstrip("/") + "/rpc", data=body, headers=_auth_headers(dev, body))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_direct(req, timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:

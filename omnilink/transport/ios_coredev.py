@@ -5,9 +5,10 @@ from __future__ import annotations
 import base64
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any
 
-from ..core.kernel import error_result
+from ..core.errors import error_result
 
 
 def _which(*names: str) -> str | None:
@@ -19,11 +20,12 @@ def _which(*names: str) -> str | None:
 
 
 def _run(cmd: list[str], timeout: int = 20, binary: bool = False) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, timeout=timeout, text=not binary)
+    return subprocess.run(cmd, capture_output=True, timeout=timeout, text=not binary,
+                          encoding=None if binary else "utf-8", errors=None if binary else "replace")
 
 
 def execute_coredev_tool(dev: Any, tool: str, args: dict[str, Any]) -> dict[str, Any]:
-    udid = args.get("udid") or dev.metadata.get("udid")
+    udid = args.get("udid") or (dev.metadata.get("udid") if dev is not None else None)
     device_flag = ["-u", udid] if udid else []
     try:
         # Documented hard platform boundaries (技术方案 1.3 / 6.4).
@@ -38,12 +40,19 @@ def execute_coredev_tool(dev: Any, tool: str, args: dict[str, Any]) -> dict[str,
             exe = _which("idevicescreenshot", "mirros", "ios-scrcpy")
             if not exe:
                 return error_result("missing_engine", "install libimobiledevice (idevicescreenshot) or MirrOS for iOS video")
-            out = args.get("output", "omnilink_ios.png")
-            p = _run([exe] + device_flag + [out])
-            if p.returncode != 0:
-                return error_result("capture_failed", p.stderr.strip())
-            from pathlib import Path
-            data = Path(out).read_bytes()
+            # Never honour a caller-supplied output path: it would let the tool write
+            # arbitrary files on the controlled host. Capture into a private temp dir.
+            import shutil as _shutil
+            import tempfile as _tempfile
+            workdir = _tempfile.mkdtemp(prefix="omnilink-ios-")
+            try:
+                out = str(Path(workdir) / "capture.png")
+                p = _run([exe] + device_flag + [out])
+                if p.returncode != 0 or not Path(out).exists():
+                    return error_result("capture_failed", (p.stderr or p.stdout or "idevicescreenshot returned no image").strip())
+                data = Path(out).read_bytes()
+            finally:
+                _shutil.rmtree(workdir, ignore_errors=True)
             from PIL import Image
             import io
             img = Image.open(io.BytesIO(data))

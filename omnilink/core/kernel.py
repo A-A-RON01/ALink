@@ -13,14 +13,16 @@ from typing import Any
 
 from .. import __version__
 from ..capabilities import (
-    clipboard, exec as exec_cap, fs as fs_cap, input as input_cap,
-    ocr as ocr_cap, power as power_cap, screen as screen_cap, ui_tree,
+    clipboard, exec as exec_cap, fs as fs_cap, health as health_cap, input as input_cap,
+    notify as notify_cap, ocr as ocr_cap, power as power_cap, record as record_cap,
+    screen as screen_cap, ui_tree,
 )
 from ..engines import adapters as engines
 from ..transport import discovery
 from .approval import ApprovalState
 from .audit import AuditLog, new_audit_id, redact_value
 from .control_state import ControlState
+from .errors import error_result
 from .models import (
     AuditRecord, CapabilityPermissions, CapabilitySet, Device, PolicyLevel, Risk, Session,
     TaskRecord, utc_now,
@@ -30,6 +32,14 @@ from .policy import (
 )
 
 POWER_TOOLS = {"wake", "shutdown", "reboot", "sleep"}
+# Internal transfer primitives that only a paired agent may invoke over RPC (used by
+# fs_transfer). They are never registered as MCP tools and would otherwise let a
+# caller sidestep the approval that guards fs_write.
+RPC_ONLY = {"fs_put", "fs_fetch"}
+RPC_AGENT = "paired-controller"
+# Orchestrators that name their endpoints in src_device/dst_device arguments: omitting
+# device_id must not be reported as ambiguous even when several devices are registered.
+MULTI_DEVICE_TOOLS = {"clipboard_sync", "fs_transfer"}
 # Controller-side orchestration must always run on the caller's kernel, never forwarded.
 CONTROLLER_ONLY = {
     "list_devices", "refresh_devices", "list_topology", "device_status", "connect", "disconnect",
@@ -41,19 +51,6 @@ REGISTRY_FILE = Path(os.environ.get("OMNILINK_DEVICE_REGISTRY") or (Path.home() 
 MAX_CHAIN_DEPTH = 4      # maximum number of agent hops auto-discovered by refresh
 MAX_CHAIN_HOPS = 6       # hard cap for a single hierarchical device_id path
 MAX_CHAIN_DEVICES = 256  # per-gateway cap on mirrored downstream devices
-
-
-def error_result(code: str, message: str, **extra: Any) -> dict[str, Any]:
-    return {
-        "ok": False,
-        "error": {
-            "code": code,
-            "message": message,
-            "retryable": code in ("timeout", "approval_required", "device_offline", "clipboard_busy"),
-            "requires_approval": code == "approval_required",
-            **extra,
-        },
-    }
 
 
 class CapabilityKernel:
@@ -504,7 +501,11 @@ class CapabilityKernel:
         if agent == "mcp-client":
             self.control_state.touch(session_id)
 
-        is_write = TOOL_RISK.get(tool, Risk.WRITE) != Risk.READ
+        if tool in RPC_ONLY and agent != RPC_AGENT:
+            return self._finish_error(audit_id, agent, device_id or "unknown", tool, args, Risk.WRITE,
+                                      "deny", "policy_denied", f"{tool} is only reachable through a paired agent RPC", started)
+
+        is_write = TOOL_RISK.get(tool, Risk.WRITE) != Risk.READ and tool not in MULTI_DEVICE_TOOLS
         dev = self._resolve_device(device_id, write=is_write)
         if isinstance(dev, dict):
             dev["audit_id"] = audit_id
@@ -550,6 +551,8 @@ class CapabilityKernel:
             result["audit_id"] = audit_id
             result["policy"] = self.policy.config.level.value
             result["duration_ms"] = int((time.monotonic() - started) * 1000)
+            if not result.get("ok"):
+                attach_hint(result)
             if session_id:
                 result["session_id"] = session_id
             if task_id:
@@ -557,7 +560,7 @@ class CapabilityKernel:
             if result.get("ok"):
                 # Keep a compact structured result mirror per MCP §1.3.
                 result["result"] = {k: v for k, v in result.items()
-                                    if k not in ("image_base64", "image", "result", "evidence")}
+                                    if k not in ("image_base64", "preview_base64", "image", "result", "evidence")}
             if self.policy.config.redact:
                 result = redact_value(result)
             self._write_audit(audit_id, agent, target, tool, args, decision.risk, "allow",
@@ -600,7 +603,7 @@ class CapabilityKernel:
 
     def _finish_error(self, audit_id, agent, target, tool, args, risk, decision, code, message,
                       started, session_id=None, task_id=None) -> dict[str, Any]:
-        result = error_result(code, message)
+        result = attach_hint(error_result(code, message))
         result.update({
             "device_id": target, "action": tool, "audit_id": audit_id,
             "policy": self.policy.config.level.value,
@@ -697,8 +700,9 @@ class CapabilityKernel:
                 }).encode("utf-8")
                 req = urllib.request.Request(agent_url.rstrip("/") + "/pair", data=payload,
                                              headers={"Content-Type": "application/json"})
+                from ..transport.link import open_direct
                 try:
-                    with urllib.request.urlopen(req, timeout=10) as resp:
+                    with open_direct(req, timeout=10) as resp:
                         reply = json.loads(resp.read().decode("utf-8"))
                 except urllib.error.HTTPError as exc:
                     try:
@@ -764,6 +768,22 @@ class CapabilityKernel:
             }
         if tool == "get_control_state":
             return {"ok": True, "control_state": self.control_state.snapshot()}
+        if tool == "health_check":
+            return health_cap.collect(top_processes=bool(args.get("top_processes", True)))
+        if tool == "screen_record":
+            return record_cap.screen_record(
+                duration_sec=args.get("duration_sec", 5), fps=args.get("fps", 2), scale=args.get("scale", 0.5),
+                image_format=args.get("format", "gif"), display_index=args.get("display_index", 0),
+                region=args.get("region"), include_preview=args.get("include_preview", True),
+                output_path=args.get("output_path"),
+            )
+        if tool == "notify":
+            return notify_cap.notify(title=args.get("title", "OmniLink"), message=args.get("message", ""),
+                                     timeout_sec=args.get("timeout_sec", 6))
+        if tool == "lock_screen":
+            return notify_cap.lock_screen()
+        if tool == "clipboard_sync":
+            return self._clipboard_sync(args)
         if tool in ("pause_mcp", "resume_mcp", "stop_mcp", "reset_mcp"):
             fn = {"pause_mcp": self.control_state.pause, "resume_mcp": self.control_state.resume,
                   "stop_mcp": self.control_state.stop, "reset_mcp": self.control_state.reset}[tool]
@@ -822,8 +842,14 @@ class CapabilityKernel:
         if tool == "fs_write":
             return fs_cap.fs_write(args["path"], str(args.get("content", "")), args.get("encoding", "utf-8"),
                                    args.get("create_backup", True), args.get("append", False))
+        if tool == "fs_put":
+            if not isinstance(args.get("data_base64"), str):
+                return error_result("invalid_arguments", "data_base64 must be a base64 string")
+            return fs_cap.fs_put(args["path"], args["data_base64"], args.get("sha256"), bool(args.get("overwrite", True)))
+        if tool == "fs_fetch":
+            return fs_cap.fs_fetch(args["path"], int(args.get("max_bytes", 12 * 1024 * 1024)))
         if tool == "fs_transfer":
-            return self._fs_transfer(args)
+            return self._fs_transfer(args, dev)
         if tool == "fs_delete":
             return fs_cap.fs_delete(args["path"], args.get("recursive", False))
         if tool == "wake":
@@ -863,25 +889,101 @@ class CapabilityKernel:
                     tool=args.get("tool"), power_only=args.get("power_only", False))}
         raise ValueError(f"unknown tool: {tool}")
 
-    def _fs_transfer(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _fs_transfer(self, args: dict[str, Any], dev: Device | None = None) -> dict[str, Any]:
+        """Copy a file locally or between the controller and a remote agent.
+
+        ``direction=upload`` sends the local ``src_path`` to ``dst_path`` on ``dst_device``;
+        ``direction=download`` fetches ``src_path`` from ``src_device`` into the local
+        ``dst_path``. Without a remote counterpart the copy stays on this host. Remote
+        transfers are capped at 12 MiB (the signed RPC body limit is 20 MiB).
+        """
         import hashlib
         import shutil
-        direction = args.get("direction", "upload")
+        direction = str(args.get("direction", "upload") or "upload").lower()
+        if direction not in ("upload", "download"):
+            return error_result("invalid_arguments", "direction must be upload or download")
         src_path = args.get("src_path")
         dst_path = args.get("dst_path")
         if not src_path or not dst_path:
             return error_result("invalid_arguments", "src_path and dst_path are required")
-        src = Path(src_path).expanduser().resolve()
-        dst = Path(dst_path).expanduser().resolve()
-        if direction == "download":
-            src, dst = dst, src
-        if not src.is_file():
-            return error_result("not_found", str(src))
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        digest = hashlib.sha256(dst.read_bytes()).hexdigest()
-        return {"ok": True, "action": "fs_transfer", "direction": direction,
-                "src": str(src), "dst": str(dst), "bytes": dst.stat().st_size, "sha256": digest}
+
+        remote_id = args.get("dst_device") if direction == "upload" else args.get("src_device")
+        remote = self._resolve_device(remote_id) if remote_id else None
+        if isinstance(remote, dict):
+            return remote
+        if remote is not None and remote.link.value == "local":
+            remote = None
+
+        if remote is None:
+            src = Path(src_path).expanduser().resolve()
+            dst = Path(dst_path).expanduser().resolve()
+            if direction == "download":
+                src, dst = dst, src
+            if not src.is_file():
+                return error_result("not_found", str(src))
+            if src == dst:
+                return error_result("invalid_arguments", "src_path and dst_path point to the same file")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copy2(src, dst)
+            except OSError as exc:
+                return error_result("io_error", str(exc))
+            digest = hashlib.sha256()
+            with dst.open("rb") as fp:
+                for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            return {"ok": True, "action": "fs_transfer", "direction": direction, "mode": "local",
+                    "src": str(src), "dst": str(dst), "bytes": dst.stat().st_size, "sha256": digest.hexdigest()}
+
+        from ..transport.link import execute_on_agent
+        if direction == "upload":
+            fetched = fs_cap.fs_fetch(src_path)
+            if not fetched.get("ok"):
+                return fetched
+            sent = execute_on_agent(remote, "fs_put", {
+                "path": dst_path, "data_base64": fetched["data_base64"],
+                "sha256": fetched["sha256"], "overwrite": bool(args.get("overwrite", True)),
+            })
+            if not sent.get("ok"):
+                return sent if isinstance(sent, dict) else error_result("device_offline", "agent returned no result")
+            return {"ok": True, "action": "fs_transfer", "direction": "upload", "mode": "remote",
+                    "src": fetched["path"], "dst": sent.get("path", dst_path), "device_id": remote.id,
+                    "bytes": fetched["bytes"], "sha256": fetched["sha256"]}
+        fetched = execute_on_agent(remote, "fs_fetch", {"path": src_path, "max_bytes": 12 * 1024 * 1024})
+        if not fetched.get("ok"):
+            return fetched if isinstance(fetched, dict) else error_result("device_offline", "agent returned no result")
+        written = fs_cap.fs_put(dst_path, fetched["data_base64"], fetched.get("sha256"), overwrite=True)
+        if not written.get("ok"):
+            return written
+        return {"ok": True, "action": "fs_transfer", "direction": "download", "mode": "remote",
+                "src": fetched["path"], "dst": written["path"], "device_id": remote.id,
+                "bytes": fetched["bytes"], "sha256": fetched["sha256"]}
+
+    def _clipboard_sync(self, args: dict[str, Any]) -> dict[str, Any]:
+        """One-shot clipboard hand-off: read on src_device, write to dst_device (both policy-checked)."""
+        src = self._resolve_device(args.get("src_device"))
+        dst = self._resolve_device(args.get("dst_device") or None)
+        for dev in (src, dst):
+            if isinstance(dev, dict):
+                return dev
+        if src.id == dst.id:
+            return error_result("invalid_arguments", "src_device and dst_device must differ")
+        for tool, target in (("get_clipboard", src), ("set_clipboard", dst)):
+            decision = self.policy.evaluate_detailed(tool, target.id, {}, target.capabilities, target.permissions)
+            if decision.decision != "allow":
+                return error_result(decision.error_code or "policy_denied",
+                                    f"{tool} on {target.id}: {decision.reason}")
+        pulled = self._execute("get_clipboard", src, {})
+        if not pulled.get("ok"):
+            pulled["error"] = {**(pulled.get("error") or {}), "stage": "get_clipboard", "device_id": src.id}
+            return pulled
+        text = pulled.get("text") or ""
+        pushed = self._execute("set_clipboard", dst, {"text": text})
+        if not pushed.get("ok"):
+            pushed["error"] = {**(pushed.get("error") or {}), "stage": "set_clipboard", "device_id": dst.id}
+            return pushed
+        return {"ok": True, "action": "clipboard_sync", "src_device": src.id, "dst_device": dst.id,
+                "length": len(text), "had_image": bool((pulled.get("image_summary") or {}).get("available"))}
 
     def _batch(self, args: dict[str, Any], dev: Device | None) -> dict[str, Any]:
         steps = args.get("steps") or []
@@ -995,3 +1097,14 @@ def summary_of(result: dict[str, Any]) -> str:
     parts = [f"{k}={str(v)[:60]}" for k, v in result.items()
              if k in ("x", "y", "length", "exit_code", "bytes", "matched", "count", "verified_online")]
     return ", ".join(parts)[:200] or "ok"
+
+
+def attach_hint(result: dict[str, Any]) -> dict[str, Any]:
+    """Add a localized, actionable hint for well-known error codes (UX: what do I do next?)."""
+    error = result.get("error") if isinstance(result, dict) else None
+    if isinstance(error, dict) and "hint" not in error:
+        from ..i18n import t
+        hint = t(f"hint.{error.get('code', '')}")
+        if hint != f"hint.{error.get('code', '')}":
+            error["hint"] = hint
+    return result

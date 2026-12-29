@@ -67,8 +67,9 @@ def wake(
             "verify_timeout_ms": verify_timeout_ms,
         }).encode("utf-8")
         req = urllib.request.Request(relay_url.rstrip("/") + "/wake", data=payload, headers=headers)
+        from ..transport.link import open_direct  # bypass desktop proxies; relay is a private link
         try:
-            with urllib.request.urlopen(req, timeout=max(8, verify_timeout_ms / 1000 + 5)) as resp:
+            with open_direct(req, timeout=max(8, verify_timeout_ms / 1000 + 5)) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             code = "relay_unauthorized" if exc.code in (401, 403) else f"relay_http_{exc.code}"

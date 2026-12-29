@@ -16,6 +16,11 @@ _SYSTEM = platform.system()
 _LAST_IMAGE: Image.Image | None = None
 _SNAPSHOTS: OrderedDict[str, Image.Image] = OrderedDict()
 _MAX_SNAPSHOTS = 20
+_MAX_SNAPSHOT_BYTES = 192 * 1024 * 1024
+
+
+def _snapshot_bytes() -> int:
+    return sum(img.width * img.height * 3 for img in _SNAPSHOTS.values())
 
 
 def screen_size(display_index: int = 0) -> tuple[int, int]:
@@ -193,7 +198,8 @@ def capture_screen(
     _LAST_IMAGE = full.copy()
     if audit_id:
         _SNAPSHOTS[audit_id] = full.copy()
-        while len(_SNAPSHOTS) > _MAX_SNAPSHOTS:
+        # Bound the memory held for dirty-rect diffs (8K frames are ~100 MB each).
+        while len(_SNAPSHOTS) > _MAX_SNAPSHOTS or _snapshot_bytes() > _MAX_SNAPSHOT_BYTES:
             _SNAPSHOTS.popitem(last=False)
 
     if scale != 1.0:

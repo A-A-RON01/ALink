@@ -51,6 +51,13 @@ def _load_or_create_token() -> str:
     return token
 
 
+def _tokens_match(candidate: Any, expected: str) -> bool:
+    """Constant-time token comparison that tolerates non-ASCII input (compare_digest raises)."""
+    if not isinstance(candidate, str):
+        return False
+    return secrets.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
 def create_server(
     level: PolicyLevel = PolicyLevel.SUPERVISED,
     allowlist: list[str] | None = None,
@@ -151,13 +158,15 @@ def create_server(
         return error_result("permission_denied", "human declined or invalid HMAC requestState")
 
     def _maybe_image_result(res: dict[str, Any], include_image: bool) -> Any:
-        if include_image and res.get("image_base64") and not res.get("changed") is False:
+        image_field = "image_base64" if res.get("image_base64") else ("preview_base64" if res.get("preview_base64") else None)
+        if include_image and image_field and res.get("changed") is not False:
             try:
                 from mcp.types import CallToolResult, ImageContent, TextContent
-                meta = {k: v for k, v in res.items() if k != "image_base64"}
+                meta = {k: v for k, v in res.items() if k not in ("image_base64", "preview_base64")}
                 return CallToolResult(
                     content=[TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)),
-                             ImageContent(type="image", data=res["image_base64"], mimeType=res.get("mime_type", "image/jpeg"))],
+                             ImageContent(type="image", data=res[image_field],
+                                          mimeType=res.get("mime_type") or res.get("preview_mime_type") or "image/jpeg")],
                     structured_content=meta,
                 )
             except ImportError:
@@ -277,6 +286,40 @@ def create_server(
     async def get_control_state(device_id: str | None = None, ctx: Context = None) -> dict[str, Any]:
         """Read GUI/MCP shared control state (AI active, paused, stopped)."""
         return await _invoke("get_control_state", device_id, {}, ctx)
+
+    @mcp.tool()
+    async def health_check(device_id: str | None = None, top_processes: bool = True, ctx: Context = None) -> dict[str, Any]:
+        """Inspect CPU, memory, swap, disks, battery, temperatures, uptime and top processes; returns warnings and a 0-100 health score."""
+        return await _invoke("health_check", device_id, {"top_processes": top_processes}, ctx)
+
+    @mcp.tool()
+    async def screen_record(device_id: str | None = None, duration_sec: float = 5, fps: float = 2,
+                     scale: float = 0.5, format: str = "gif", display_index: int = 0,
+                     region: dict[str, int] | None = None, include_preview: bool = True,
+                     output_path: str | None = None, ctx: Context = None) -> dict[str, Any]:
+        """Record the screen for up to 60 s (max 5 fps, 150 frames) into an animated GIF or MP4 (ffmpeg); returns the saved path, changed-frame count and a JPEG preview."""
+        return await _invoke("screen_record", device_id, {
+            "duration_sec": duration_sec, "fps": fps, "scale": scale, "format": format,
+            "display_index": display_index, "region": region, "include_preview": include_preview,
+            "output_path": output_path,
+        }, ctx)
+
+    @mcp.tool()
+    async def notify(device_id: str | None = None, message: str = "", title: str = "OmniLink",
+                timeout_sec: int = 6, ctx: Context = None) -> dict[str, Any]:
+        """Show a native desktop notification on the controlled device to get the human's attention (non-interactive, auto-dismisses)."""
+        return await _invoke("notify", device_id, {"message": message, "title": title, "timeout_sec": timeout_sec}, ctx)
+
+    @mcp.tool()
+    async def lock_screen(device_id: str | None = None, ctx: Context = None) -> dict[str, Any]:
+        """Lock the controlled workstation (session stays logged in; unlock requires the OS password)."""
+        return await _invoke("lock_screen", device_id, {}, ctx)
+
+    @mcp.tool()
+    async def clipboard_sync(device_id: str | None = None, src_device: str | None = None,
+                       dst_device: str | None = None, ctx: Context = None) -> dict[str, Any]:
+        """Copy clipboard text from src_device to dst_device in one call (both ends must grant clipboard permission)."""
+        return await _invoke("clipboard_sync", device_id, {"src_device": src_device, "dst_device": dst_device}, ctx)
 
     # ---- Real OS-level input ----
     @mcp.tool()
@@ -398,11 +441,11 @@ def create_server(
     @mcp.tool()
     async def fs_transfer(src_device: str | None = None, dst_device: str | None = None,
                     src_path: str = "", dst_path: str = "", direction: str = "upload",
-                    device_id: str | None = None, ctx: Context = None) -> dict[str, Any]:
-        """Copy a file with checksum verification (subject to path sandbox)."""
+                    overwrite: bool = True, device_id: str | None = None, ctx: Context = None) -> dict[str, Any]:
+        """Copy a file with SHA-256 verification: locally, or upload/download between the controller and an agent (<= 12 MiB)."""
         return await _invoke("fs_transfer", device_id, {"src_device": src_device, "dst_device": dst_device,
                                                   "src_path": src_path, "dst_path": dst_path,
-                                                  "direction": direction}, ctx)
+                                                  "direction": direction, "overwrite": overwrite}, ctx)
 
     @mcp.tool()
     async def fs_delete(device_id: str | None = None, path: str = "", recursive: bool = False, ctx: Context = None) -> Any:
@@ -483,7 +526,7 @@ def create_server(
                    config_file: str | None = None, device_id: str | None = None,
                    ctx: Context = None) -> dict[str, Any]:
         """Human-only: switch policy level or load a YAML policy file."""
-        if not secrets.compare_digest(approval_token, kernel.policy.approval_token):
+        if not _tokens_match(approval_token, kernel.policy.approval_token):
             return {"ok": False, "error": {"code": "invalid_approval_token", "message": "invalid token"}}
         return kernel.set_policy(level=None if config_file and level == "supervised" else level,
                                  allowlist=allowlist, denylist=denylist, fs_roots=fs_roots,
@@ -517,8 +560,13 @@ def main() -> None:
     parser.add_argument("--fs-root", action="append", default=[])
     parser.add_argument("--discoverable", action="store_true", help="Respond to LAN discovery pings")
     parser.add_argument("--mcp-token", default=None, help="Bearer token for HTTP transport (else OMNILINK_MCP_TOKEN or generated)")
+    parser.add_argument("--show-token", action="store_true",
+                        help="print the human approval token to stderr (default: only its file path, so AI clients cannot read it from logs)")
+    parser.add_argument("--lang", default=None, help="interface language, e.g. zh-CN, en, ja (else OMNILINK_LANG / settings / system locale)")
     args = parser.parse_args()
 
+    from .i18n import init_language, t
+    init_language(args.lang)
     mcp, kernel = create_server(PolicyLevel(args.level), fs_roots=args.fs_root or None,
                                 policy_file=args.policy_file, default_device=args.device)
     if args.stdio:
@@ -527,8 +575,9 @@ def main() -> None:
         start_responder()
     # stdio: stdout is reserved for JSON-RPC framing; all logs go to stderr.
     print(f"[omnilink] policy={kernel.policy.config.level.value} audit={kernel.audit.path}", file=sys.stderr)
-    print(f"[omnilink] HUMAN approval token (do not share with AI): {kernel.policy.approval_token}", file=sys.stderr)
-    print(f"[omnilink] token also saved at {_TOKEN_FILE}", file=sys.stderr)
+    if args.show_token or os.environ.get("OMNILINK_SHOW_TOKEN", "") == "1":
+        print(f"[omnilink] HUMAN approval token (do not share with AI): {kernel.policy.approval_token}", file=sys.stderr)
+    print(f"[omnilink] {t('mcp.token_file', path=str(_TOKEN_FILE))}", file=sys.stderr)
     if args.transport == "streamable-http":
         from .mcp_http import run_http
         run_http(mcp, host=args.host, port=args.port, bearer_token=args.mcp_token)

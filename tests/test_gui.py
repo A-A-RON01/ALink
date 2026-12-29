@@ -18,6 +18,7 @@ def gui_root(monkeypatch):
     except (tk.TclError, OSError) as exc:
         pytest.skip(f"Tk display unavailable: {exc}")
     monkeypatch.setattr(gui_mod, "_load_or_create_token", lambda: "test-gui-human-token")
+    monkeypatch.setattr(gui_mod.messagebox, "showinfo", lambda *a, **k: None)  # welcome dialog must never block tests
     app = gui_mod.OmniLinkGUI(root)
     yield root, app
     app.on_close()
@@ -50,6 +51,12 @@ def test_device_tree_selects_by_id_not_index(gui_root):
     assert '"chained": true' in app.dev_detail.get("1.0", "end")
 
 
+def test_first_run_hint_shows_once(gui_root, monkeypatch):
+    _root, app = gui_root
+    from omnilink.i18n import load_settings
+    assert load_settings().get("first_run_done") is True  # constructor recorded the welcome
+
+
 def test_approval_center_uses_shared_queue_and_shared_token(gui_root):
     _root, app = gui_root
     sig = action_signature("shutdown", None, {"delay_sec": 5})
@@ -67,16 +74,59 @@ def test_power_approval_switches_to_approval_tab(gui_root):
     _root, app = gui_root
     app._after_power("shutdown", {"ok": False, "error": {"code": "approval_required", "message": "need approval"}})
     assert app.tabs.index(app.tabs.select()) == 2
-    assert "审批" in app.status.cget("text")
+    from omnilink.i18n import t
+    assert t("gui.power_needs_approval") in app.status.cget("text")
 
 
 def test_audit_filter_modes(gui_root):
     _root, app = gui_root
     app.kernel.call("exec_command", None, {"command": "echo gui-smoke"})
-    for mode in ("全部", "需审批", "失败", "危险操作"):
-        app.audit_filter.set(mode)
-        app._render_audit()
-    assert app.audit_stream.get("1.0", "end").strip() or True
+    for index in range(4):
+        app.audit_filter.current(index)
+        app._render_audit(force=True)
+    assert app.audit_filter.get()  # labels are localized strings, logic uses the index
+
+
+def test_click_mode_is_index_not_label(gui_root):
+    from types import SimpleNamespace
+    _root, app = gui_root
+    app._photo = object()
+    app._scale_x = app._scale_y = 1.0
+    captured = {}
+    app._call_async = lambda tool, args=None, done=None: captured.update({"tool": tool, "args": args})
+    for index, expected in enumerate(("click", "right_click", "double_click", "move")):
+        app.click_mode.current(index)
+        captured.clear()
+        app.on_canvas_click(SimpleNamespace(x=10, y=20))
+        assert captured["tool"] == expected and captured["args"] == {"x": 10, "y": 20}
+
+
+def test_language_switch_rebuilds_widgets_and_persists(gui_root, monkeypatch):
+    _root, app = gui_root
+    from omnilink.i18n import get_language, load_settings
+    codes = app.lang_codes
+    app.lang_box.current(codes.index("ja"))
+    app.on_language_change()
+    assert get_language() == "ja" and load_settings().get("language") == "ja"
+    assert "コンソール" in _root.title()
+    topbar_buttons = [w.cget("text") for w in _root.winfo_children()[0].winfo_children() if isinstance(w, gui_mod.ttk.Button)]
+    assert "デバイスを更新" in topbar_buttons and "環境診断" in topbar_buttons
+    app.lang_box.current(codes.index("zh_CN"))
+    app.on_language_change()
+    assert "统一跨设备控制台" in _root.title()
+    assert load_settings().get("language") == "zh_CN"
+
+
+def test_health_render_localizes_warnings(gui_root, monkeypatch):
+    _root, app = gui_root
+    shown = {}
+    monkeypatch.setattr(app, "_show_text", lambda title, text: shown.update({"title": title, "text": text}))
+    app._render_health({"ok": True, "score": 60, "status": "degraded",
+                        "health": {"cpu": {"percent": 95}, "memory": {"percent": 40}, "disks": [{"mount": "C:", "percent": 95.2}],
+                                   "battery": {"percent": 15, "plugged": False}, "uptime_sec": 7200},
+                        "warnings": [{"code": "cpu_high", "value": 95, "limit": 90}, {"code": "disk_high", "value": {"mount": "C:"}, "limit": 90},
+                                     {"code": "battery_low", "value": 15, "limit": 20}]})
+    assert "60" in shown["text"] and "95" in shown["text"] and "2" in shown["text"]  # score, warning, uptime hours
 
 
 def test_gui_run_command_uses_supported_shell(gui_root, monkeypatch):

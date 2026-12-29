@@ -80,6 +80,21 @@ def get_clipboard() -> dict:
     return {"ok": False, "error": {"code": "unsupported_os", "message": _SYSTEM}}
 
 
+def _alloc_movable(kernel32: Any, data: bytes) -> tuple[int, int]:
+    """Allocate a GMEM_MOVEABLE block and copy `data` into it (64-bit safe)."""
+    import ctypes
+    handle = kernel32.GlobalAlloc(0x0002, len(data))
+    if not handle:
+        return 0, 0
+    ptr = kernel32.GlobalLock(handle)
+    if not ptr:
+        kernel32.GlobalFree(handle)
+        return 0, 0
+    ctypes.memmove(ptr, data, len(data))
+    kernel32.GlobalUnlock(handle)
+    return handle, ptr
+
+
 def set_clipboard(text: str) -> dict:
     if _SYSTEM == "Windows":
         import ctypes
@@ -87,18 +102,19 @@ def set_clipboard(text: str) -> dict:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         CF_UNICODETEXT = 13
-        GMEM_MOVEABLE = 0x0002
         _configure_win32(user32, kernel32)
         data = (text + "\0").encode("utf-16-le")
-        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
-        ptr = kernel32.GlobalLock(handle)
-        ctypes.memmove(ptr, data, len(data))
-        kernel32.GlobalUnlock(handle)
         if not user32.OpenClipboard(None):
             return {"ok": False, "error": {"code": "clipboard_busy", "retryable": True, "message": "OpenClipboard failed"}}
         try:
+            handle, ptr = _alloc_movable(kernel32, data)
+            if not handle:
+                return {"ok": False, "error": {"code": "allocation_failed", "message": "GlobalAlloc failed for clipboard data"}}
             user32.EmptyClipboard()
-            user32.SetClipboardData(CF_UNICODETEXT, handle)
+            if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+                kernel32.GlobalFree(handle)
+                return {"ok": False, "error": {"code": "clipboard_busy", "retryable": True, "message": "SetClipboardData failed"}}
+            # Ownership passes to the system on success; the handle must not be freed here.
             return {"ok": True, "length": len(text)}
         finally:
             user32.CloseClipboard()
@@ -118,8 +134,12 @@ def set_clipboard(text: str) -> dict:
 def set_clipboard_image(image_b64: str) -> dict:
     """Write a base64-encoded PNG image to the clipboard."""
     from PIL import Image
-    raw = base64.b64decode(image_b64)
-    img = Image.open(io.BytesIO(raw))
+    try:
+        raw = base64.b64decode(image_b64, validate=True)
+        img = Image.open(io.BytesIO(raw))
+        img.load()
+    except (ValueError, TypeError, OSError) as exc:
+        return {"ok": False, "error": {"code": "invalid_image", "message": f"expected a base64-encoded image: {exc}"}}
     if _SYSTEM == "Windows":
         import ctypes
         from ctypes import wintypes
@@ -131,15 +151,16 @@ def set_clipboard_image(image_b64: str) -> dict:
         img.convert("RGB").save(buf, format="BMP")
         dib = buf.getvalue()[14:]  # strip BITMAPFILEHEADER
         data = dib + b"\x00" * ((-len(dib)) % 2)
-        handle = kernel32.GlobalAlloc(0x0002, len(data))
-        ptr = kernel32.GlobalLock(handle)
-        ctypes.memmove(ptr, data, len(data))
-        kernel32.GlobalUnlock(handle)
         if not user32.OpenClipboard(None):
-            return {"ok": False, "error": {"code": "clipboard_busy", "message": "OpenClipboard failed"}}
+            return {"ok": False, "error": {"code": "clipboard_busy", "retryable": True, "message": "OpenClipboard failed"}}
         try:
+            handle, ptr = _alloc_movable(kernel32, data)
+            if not handle:
+                return {"ok": False, "error": {"code": "allocation_failed", "message": "GlobalAlloc failed for clipboard image"}}
             user32.EmptyClipboard()
-            user32.SetClipboardData(CF_DIB, handle)
+            if not user32.SetClipboardData(CF_DIB, handle):
+                kernel32.GlobalFree(handle)
+                return {"ok": False, "error": {"code": "clipboard_busy", "retryable": True, "message": "SetClipboardData failed"}}
             return {"ok": True, "bytes": len(data), "format": "dib"}
         finally:
             user32.CloseClipboard()

@@ -16,6 +16,8 @@ from typing import Any
 
 from starlette.responses import JSONResponse
 
+from .core.errors import constant_time_eq
+
 HTTP_TOKEN_FILE = Path.home() / ".omnilink" / "http_token"
 MAX_BODY_BYTES = 1024 * 1024
 MAX_CONCURRENT = 4
@@ -71,7 +73,7 @@ class SecurityMiddleware:
 
         token = self.token_provider()
         auth = headers.get(b"authorization", b"").decode("latin-1")
-        if not secrets.compare_digest(auth, f"Bearer {token}"):
+        if not constant_time_eq(auth, f"Bearer {token}"):
             return await self._reject(send, 401, "valid Bearer token required")
 
         origin = headers.get(b"origin", b"").decode("latin-1")

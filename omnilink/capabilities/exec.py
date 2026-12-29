@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import locale
 import os
 import platform
 import subprocess
@@ -37,6 +38,25 @@ def _build_env(env: dict[str, str] | None) -> dict[str, str]:
     return child
 
 
+def _decode_output(raw: bytes | None) -> str:
+    """Decode child-process output without producing mojibake.
+
+    cmd.exe / PowerShell on a cp936 Windows host emit GBK, while PowerShell 7 and
+    most Unix tools emit UTF-8. Try UTF-8 first, then the host's ANSI code page,
+    then fall back to a lossy UTF-8 read. OMNILINK_OUTPUT_ENCODING forces a codec.
+    """
+    if not raw:
+        return ""
+    forced = os.environ.get("OMNILINK_OUTPUT_ENCODING")
+    candidates = [forced] if forced else ["utf-8", locale.getpreferredencoding(False) or "mbcs"]
+    for codec in candidates:
+        try:
+            return raw.decode(codec)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def exec_command(
     command: str | list[str],
     shell: str | None = None,
@@ -47,6 +67,7 @@ def exec_command(
     capture_output: bool = True,
 ) -> dict[str, Any]:
     timeout_ms = max(100, min(timeout_ms, 120000))
+    max_output_bytes = max(1024, min(int(max_output_bytes), 4 * 1024 * 1024))
     if isinstance(command, list):
         argv = [str(x) for x in command]
         use_shell = False
@@ -67,7 +88,6 @@ def exec_command(
         "shell": use_shell, "cwd": cwd, "env": _build_env(env),
         "stdout": subprocess.PIPE if capture_output else subprocess.DEVNULL,
         "stderr": subprocess.PIPE if capture_output else subprocess.DEVNULL,
-        "text": True, "encoding": "utf-8", "errors": "replace",
     }
     if _SYSTEM == "Windows":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -87,8 +107,8 @@ def exec_command(
     except FileNotFoundError as exc:
         return {"ok": False, "error": {"code": "shell_not_found", "message": str(exc)}}
     duration_ms = int((time.monotonic() - start) * 1000)
-    stdout = redact((stdout or "")[:max_output_bytes])
-    stderr = redact((stderr or "")[:max_output_bytes])
+    stdout = redact(_decode_output(stdout)[:max_output_bytes])
+    stderr = redact(_decode_output(stderr)[:max_output_bytes])
     return {
         "ok": not timed_out,
         "action": "exec_command",

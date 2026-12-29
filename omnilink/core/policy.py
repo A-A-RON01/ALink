@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .errors import constant_time_eq
 from .models import CapabilityPermissions, PolicyLevel, Risk
 
 # Tool risk classification (MCP tool annotations). Anything not listed defaults to WRITE.
@@ -33,6 +34,8 @@ TOOL_RISK: dict[str, Risk] = {
     "get_clipboard": Risk.READ,
     "get_device_info": Risk.READ,
     "get_control_state": Risk.READ,
+    "health_check": Risk.READ,
+    "fs_fetch": Risk.READ,
     "pair_device": Risk.READ,
     "audit_recent": Risk.READ,
     "wait_for": Risk.READ,
@@ -57,8 +60,13 @@ TOOL_RISK: dict[str, Risk] = {
     "fs_read": Risk.READ,
     "fs_write": Risk.DANGEROUS,
     "fs_transfer": Risk.WRITE,
+    "fs_put": Risk.WRITE,
     "fs_delete": Risk.DANGEROUS,
     "wake": Risk.WRITE,
+    "screen_record": Risk.WRITE,
+    "clipboard_sync": Risk.WRITE,
+    "notify": Risk.WRITE,
+    "lock_screen": Risk.WRITE,
     "shutdown": Risk.DANGEROUS,
     "reboot": Risk.DANGEROUS,
     "sleep": Risk.DANGEROUS,
@@ -82,6 +90,9 @@ TOOL_PERMISSION: dict[str, str] = {
     "get_clipboard": "clipboard", "set_clipboard": "clipboard",
     "exec_command": "shell",
     "fs_list": "file", "fs_read": "file", "fs_write": "file", "fs_transfer": "file", "fs_delete": "file",
+    "fs_put": "file", "fs_fetch": "file",
+    "health_check": "view", "screen_record": "view",
+    "clipboard_sync": "clipboard", "lock_screen": "power",
     "wake": "power", "shutdown": "power", "reboot": "power", "sleep": "power",
 }
 
@@ -93,8 +104,10 @@ TOOL_CAPABILITY: dict[str, str] = {
     "tap": "input", "swipe": "input",
     "exec_command": "exec",
     "fs_list": "fs", "fs_read": "fs", "fs_write": "fs", "fs_transfer": "fs", "fs_delete": "fs",
-    "wake": "power", "shutdown": "power", "reboot": "power", "sleep": "power",
-    "get_clipboard": "clipboard", "set_clipboard": "clipboard",
+    "fs_put": "fs", "fs_fetch": "fs",
+    "wake": "power", "shutdown": "power", "reboot": "power", "sleep": "power", "lock_screen": "power",
+    "get_clipboard": "clipboard", "set_clipboard": "clipboard", "clipboard_sync": "clipboard",
+    "screen_record": "capture",
 }
 
 DEFAULT_ENV_ALLOWLIST = [
@@ -138,6 +151,16 @@ def protected_dir() -> Path:
     return (Path.home() / ".omnilink").resolve()
 
 
+# Credential stores and shell startup files. fs_* tools must not touch these even
+# under the default supervised policy (fs_read/fs_list execute without approval):
+# reading a private key or writing a shell rc file is equivalent to shell access.
+SENSITIVE_HOME_ENTRIES = frozenset({
+    ".bashrc", ".bash_profile", ".profile", ".zshrc", ".zshenv", ".gitconfig", ".netrc",
+})
+# Credential directories are protected wherever they live (other users' homes included).
+SENSITIVE_DIRS = frozenset({".ssh", ".gnupg", ".omnilink", ".aws", ".kube", ".docker"})
+
+
 def is_protected_path(path: str | Path) -> bool:
     resolved = Path(path).expanduser().resolve()
     try:
@@ -145,6 +168,28 @@ def is_protected_path(path: str | Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def is_sensitive_path(path: str | Path) -> bool:
+    """True for credential stores and shell startup files (reads and writes alike)."""
+    resolved = Path(path).expanduser().resolve()
+    parts = resolved.parts
+    if SENSITIVE_DIRS.intersection(parts):
+        return True
+    home = Path.home().resolve()
+    try:
+        relative = resolved.relative_to(home)
+    except ValueError:
+        return False
+    parts = relative.parts
+    if not parts:
+        return False
+    if parts[0] in SENSITIVE_HOME_ENTRIES:
+        return True
+    if len(parts) >= 5 and parts[:4] == ("AppData", "Roaming", "Microsoft", "Windows"):
+        # PowerShell profile.ps1 and the Startup folder give code-execution persistence.
+        return parts[4] in ("PowerShell", "Start Menu", "SystemPowerShell")
+    return False
 
 
 @dataclass
@@ -274,6 +319,8 @@ class PolicyConfig:
         resolved = Path(path).expanduser().resolve()
         if is_protected_path(resolved):
             return False, "access to OmniLink secret/control directory is forbidden"
+        if is_sensitive_path(resolved):
+            return False, "access to credential stores and shell startup files is forbidden"
         if not self.fs_roots:
             return True, "no path sandbox configured"
         for root in self.fs_roots:
@@ -533,6 +580,12 @@ class PolicyEngine:
                 ok, reason = self.config.allows_path(str(arguments[key]))
                 if not ok:
                     return PolicyDecision("deny", reason, risk, "policy_denied")
+        if tool == "clipboard_sync":
+            # Pulling a clipboard from one device and pushing it to another exercises
+            # two clipboard permissions; check both ends before any data moves.
+            for side in ("src_device", "dst_device"):
+                if arguments.get(side) is not None and not isinstance(arguments[side], str):
+                    return PolicyDecision("deny", f"{side} must be a device_id string", risk, "policy_denied")
         # Power operations always require a second confirmation, even under `autonomous`
         # or an explicit `capabilities.shutdown: allow` (MCP §2.5 / 技术方案 §5.3).
         if previously_approved:
@@ -576,7 +629,7 @@ class PolicyEngine:
         return item
 
     def resolve_approval(self, approval_id: str, decision: str, token: str) -> tuple[bool, str]:
-        if not secrets.compare_digest(token, self.approval_token):
+        if not constant_time_eq(token, self.approval_token):
             return False, "invalid approval token"
         if decision not in ("approve", "deny"):
             return False, "decision must be approve or deny"

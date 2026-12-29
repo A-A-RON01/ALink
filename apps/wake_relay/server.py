@@ -7,7 +7,6 @@ Reach it over Tailscale/WireGuard from anywhere; never expose to the public inte
 from __future__ import annotations
 
 import argparse
-import hmac
 import json
 import os
 import socket
@@ -18,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from omnilink.capabilities.power import _magic_packet  # noqa: E402
+from omnilink.core.errors import constant_time_eq  # noqa: E402
 
 TOKEN = os.environ.get("OMNILINK_RELAY_TOKEN", "")
 HOST = os.environ.get("OMNILINK_RELAY_HOST", "127.0.0.1")
@@ -45,7 +45,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         # Fail closed: a Relay without a configured token must never accept /wake.
         if not TOKEN:
             return False
-        return hmac.compare_digest(self.headers.get("Authorization", ""), f"Bearer {TOKEN}")
+        return constant_time_eq(self.headers.get("Authorization", ""), f"Bearer {TOKEN}")
 
     def do_GET(self) -> None:
         if self.path == "/health":
@@ -96,10 +96,19 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default=HOST, help="bind address (default: OMNILINK_RELAY_HOST or 127.0.0.1)")
     parser.add_argument("--port", type=int, default=PORT, help="bind port (default: OMNILINK_RELAY_PORT or 8766)")
     parser.add_argument("--token", default=TOKEN, help="Bearer token (default: OMNILINK_RELAY_TOKEN; required for /wake)")
+    parser.add_argument("--lang", default=None, help="interface language, e.g. zh-CN, en, ja")
     args = parser.parse_args(argv)
     HOST, PORT, TOKEN = args.host, args.port, args.token
-    server = ThreadingHTTPServer((HOST, PORT), RelayHandler)
-    print(f"[wake-relay] listening on {HOST}:{PORT} (token={'set' if TOKEN else 'none'})", flush=True)
+    from omnilink.i18n import init_language, t  # noqa: E402
+    init_language(args.lang)
+    try:
+        server = ThreadingHTTPServer((HOST, PORT), RelayHandler)
+    except OSError as exc:
+        print(f"[wake-relay] {t('relay.bind_failed', host=HOST, port=PORT, error=exc)}", flush=True)
+        raise SystemExit(2) from exc
+    print(f"[wake-relay] {t('relay.listening', host=HOST, port=PORT)}", flush=True)
+    if not TOKEN:
+        print(f"[wake-relay] {t('relay.fail_closed')}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -11,15 +11,21 @@ from . import screen as screen_mod
 
 
 def ocr(region: dict[str, int] | None = None, language: str = "auto") -> dict[str, Any]:
-    started = time.monotonic()
+    """Offline OCR of this host's screen."""
     img = screen_mod._grab().convert("RGB")
     if region:
         x, y = int(region.get("x", 0)), int(region.get("y", 0))
         w, h = int(region.get("width", img.width - x)), int(region.get("height", img.height - y))
         img = img.crop((x, y, min(img.width, x + w), min(img.height, y + h)))
-        offset_x, offset_y = x, y
-    else:
-        offset_x = offset_y = 0
+        return ocr_image(img, language, (x, y))
+    return ocr_image(img, language)
+
+
+def ocr_image(img: Image.Image, language: str = "auto", offset: tuple[int, int] = (0, 0)) -> dict[str, Any]:
+    """OCR an already captured image (local screen, phone screencap, window crop)."""
+    started = time.monotonic()
+    img = img.convert("RGB")
+    offset_x, offset_y = offset
 
     try:
         import numpy as np

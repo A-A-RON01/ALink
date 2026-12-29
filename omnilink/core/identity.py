@@ -72,6 +72,11 @@ class PinPairing:
         self._attempts: dict[str, int] = {}
 
     def issue(self, peer_hint: str = "") -> dict[str, Any]:
+        now = time.time()
+        for token, (_, expires) in list(self._pins.items()):
+            if expires <= now:
+                self._pins.pop(token, None)
+                self._attempts.pop(token, None)
         pin = f"{secrets.randbelow(1000000):06d}"
         token = secrets.token_urlsafe(24)
         expires = time.time() + self.ttl_sec
@@ -80,6 +85,8 @@ class PinPairing:
         return {"pin": pin, "pairing_token": token, "expires_at": expires, "peer_hint": peer_hint}
 
     def verify(self, pairing_token: str, pin: str, device_public_key: str = "") -> tuple[bool, str]:
+        if not isinstance(pairing_token, str) or not isinstance(pin, str):
+            return False, "pairing_token and pin must be strings"
         item = self._pins.get(pairing_token)
         if not item:
             return False, "unknown or already-used pairing_token"
@@ -92,7 +99,9 @@ class PinPairing:
             self._pins.pop(pairing_token, None)
             self._attempts.pop(pairing_token, None)
             return False, "too many failed PIN attempts; pairing invalidated"
-        if not hmac.compare_digest(expected, str(pin)):
+        # Compare raw bytes: compare_digest rejects non-ASCII str with TypeError,
+        # which an attacker could trigger by sending a Unicode PIN.
+        if not hmac.compare_digest(expected.encode("utf-8"), pin.encode("utf-8")):
             attempts = self._attempts.get(pairing_token, 0) + 1
             self._attempts[pairing_token] = attempts
             if attempts >= self.max_attempts:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import re
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
@@ -30,16 +31,36 @@ def _adb() -> str:
     return exe
 
 
+_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,127}$")
+
+
+def safe_serial(serial: str | None) -> str | None:
+    """Reject serials that could smuggle adb options or chain-path separators."""
+    if serial is None:
+        return None
+    serial = str(serial)
+    return serial if _SERIAL_RE.match(serial) else None
+
+
 def adb_run(serial: str | None, args: list[str], timeout: int = 20, binary: bool = False) -> subprocess.CompletedProcess:
     cmd = [_adb()]
     if serial:
         cmd += ["-s", serial]
     cmd += args
-    return subprocess.run(cmd, capture_output=True, timeout=timeout, text=not binary)
+    return subprocess.run(cmd, capture_output=True, timeout=timeout, text=not binary,
+                          encoding=None if binary else "utf-8", errors=None if binary else "replace")
+
+
+def quote_remote(text: str) -> str:
+    """POSIX single-quote escaping for `adb shell`, which re-parses its argument on the device."""
+    return "'" + text.replace("'", "'\\''") + "'"
 
 
 def execute_adb_tool(dev: Any, tool: str, args: dict[str, Any]) -> dict[str, Any]:
-    serial = args.get("serial") or dev.metadata.get("serial") or (dev.address if dev.address != "127.0.0.1" else None)
+    raw_serial = args.get("serial") or dev.metadata.get("serial") or (dev.address if dev.address != "127.0.0.1" else None)
+    serial = safe_serial(raw_serial)
+    if raw_serial and not serial:
+        return error_result("invalid_serial", "device serial contains unsupported characters")
     try:
         if tool == "capture_screen":
             p = adb_run(serial, ["exec-out", "screencap", "-p"], timeout=20, binary=True)
@@ -75,10 +96,15 @@ def execute_adb_tool(dev: Any, tool: str, args: dict[str, Any]) -> dict[str, Any
             return {"ok": True, "action": tool, "keycodes": codes}
         if tool == "type_text":
             text = str(args.get("text", ""))
+            if len(text) > 2000:
+                return error_result("invalid_arguments", "type_text is limited to 2000 characters per call")
+            if any(ord(c) < 32 or ord(c) == 127 for c in text):
+                return error_result("invalid_arguments", "control characters (including newlines) are not supported by adb input text")
             if any(ord(c) > 127 for c in text):
                 return error_result("unsupported", "Unicode text via adb input requires scrcpy IME; launch scrcpy for Chinese input")
-            escaped = text.replace(" ", "%s").replace("&", "\\&").replace("'", "\\'")
-            p = adb_run(serial, ["shell", "input", "text", escaped])
+            # adb shell re-parses its argument with the device shell, so plain text
+            # like `a; reboot` would otherwise run as a command. Quote for the remote sh.
+            p = adb_run(serial, ["shell", "input text " + quote_remote(text.replace(" ", "%s"))])
             return {"ok": p.returncode == 0, "action": "type_text", "length": len(text)}
         if tool == "exec_command":
             cmd = args.get("command", "")
@@ -124,8 +150,25 @@ def execute_adb_tool(dev: Any, tool: str, args: dict[str, Any]) -> dict[str, Any
         if tool == "wake":
             return error_result("unsupported", "Android has no reliable software Wake-on-LAN; use Alarm/timer boot on supported models")
         if tool == "ocr":
-            from ..capabilities.ocr import ocr
-            return ocr(region=args.get("region"), language=args.get("language", "auto"))
+            # OCR the phone's screen (not the controller's) by piping the screencap into the engine.
+            import io
+            from PIL import Image
+            from ..capabilities.ocr import ocr_image
+            cap = adb_run(serial, ["exec-out", "screencap", "-p"], timeout=20, binary=True)
+            if cap.returncode != 0 or not cap.stdout:
+                return error_result("capture_failed", "adb screencap failed before OCR")
+            return ocr_image(Image.open(io.BytesIO(cap.stdout)), language=args.get("language", "auto"))
+        if tool == "health_check":
+            from ..capabilities.health import summarize
+            p = adb_run(serial, ["shell", "dumpsys", "battery"])
+            battery_lines = [ln.strip() for ln in p.stdout.splitlines() if "level" in ln or "temperature" in ln]
+            mem = adb_run(serial, ["shell", "cat", "/proc/meminfo"])
+            return summarize({
+                "os": "android",
+                "battery": {"raw": battery_lines[:4]},
+                "memory": {"raw": [ln.strip() for ln in mem.stdout.splitlines() if ln.startswith(("MemTotal", "MemAvailable"))]},
+                "engine": "adb",
+            })
         return error_result("unsupported", f"tool {tool} is not implemented for Android ADB link; use scrcpy or RustDesk")
     except (subprocess.TimeoutExpired, OSError) as exc:
         return error_result("timeout" if isinstance(exc, subprocess.TimeoutExpired) else "device_offline", str(exc))

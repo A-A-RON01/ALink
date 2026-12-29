@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -13,6 +15,12 @@ from typing import Any
 
 DISCOVERY_PORT = 21120
 RUSTDESK_LAN_PORT = 21118
+_SAFE_ID = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def safe_device_slug(value: str) -> str:
+    """Serials / UDIDs come from external tools; keep only characters valid in a chain id."""
+    return _SAFE_ID.sub("-", str(value)).strip("-")[:64]
 
 
 def local_device() -> dict[str, Any]:
@@ -105,8 +113,8 @@ def discover_usb_phones() -> list[dict[str, Any]]:
                 if len(parts) >= 2 and parts[1] == "device":
                     serial = parts[0]
                     out.append({
-                        "id": "android-" + serial.replace(":", "-"),
-                        "name": f"Android ({serial})", "os": "android", "link": "usb_adb",
+                        "id": "android-" + safe_device_slug(serial),
+                        "name": f"Android ({serial[:32]})", "os": "android", "link": "usb_adb",
                         "address": serial, "online": True, "engine": "scrcpy+adb",
                         "metadata": {"serial": serial},
                     })
@@ -120,7 +128,7 @@ def discover_usb_phones() -> list[dict[str, Any]]:
                 udid = line.strip()
                 if udid and len(udid) >= 16:
                     out.append({
-                        "id": "ios-" + udid[:16], "name": f"iOS ({udid[:8]})", "os": "ios",
+                        "id": "ios-" + safe_device_slug(udid[:16]), "name": f"iOS ({udid[:8]})", "os": "ios",
                         "link": "usb_coredev", "address": udid, "online": True,
                         "engine": "mirros+pymobiledevice3", "metadata": {"udid": udid},
                     })
@@ -129,9 +137,15 @@ def discover_usb_phones() -> list[dict[str, Any]]:
     return out
 
 
-def start_responder() -> None:
-    """Run a background UDP responder so this host is discoverable on the LAN."""
+def start_responder() -> bool:
+    """Run a background UDP responder so this host is discoverable on the LAN.
+
+    The reply carries hostname / OS / IP, which some users do not want broadcast;
+    set ``OMNILINK_DISCOVERABLE=0`` to keep the host silent. Returns whether it started.
+    """
     import threading
+    if os.environ.get("OMNILINK_DISCOVERABLE", "1").lower() in ("0", "false", "no", "off"):
+        return False
     local = local_device()
 
     def _loop() -> None:
@@ -153,3 +167,4 @@ def start_responder() -> None:
                 continue
 
     threading.Thread(target=_loop, daemon=True, name="omnilink-discovery").start()
+    return True

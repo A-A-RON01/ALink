@@ -6,7 +6,32 @@
 
 跨设备统一控制平台：**一台 Win/macOS/Linux 电脑 → 控制 Win/macOS/Linux 电脑 + Android/iOS 手机**，覆盖有网、远程、离线直连，提供 **GUI 图形界面**、**AI MCP 无界面** 与 **`omnilink-cli` 命令行**三种前端，共用同一套 `CapabilityKernel`（能力不分叉）。
 
-当前版本 0.2.0，仓库地址 <https://github.com/A-A-RON01/ALink>。**已提供 Windows x64 独立 exe（`dist/`），Linux 与 macOS 需在各自系统上打包运行。** 详细设计见 `docs/技术方案.md`、`docs/MCP工具与权限设计.md`，逐项需求对照见 `docs/需求核对清单.md`，安全审计见 `docs/安全审计与功能说明.md`。
+当前版本 0.3.0，仓库地址 <https://github.com/A-A-RON01/ALink>。**已提供 Windows x64 独立 exe（`dist/`），Linux 与 macOS 需在各自系统上打包运行。** 详细设计见 `docs/技术方案.md`、`docs/MCP工具与权限设计.md`，逐项需求对照见 `docs/需求核对清单.md`，安全审计见 `docs/安全审计与功能说明.md`。
+
+### 多语言支持
+
+界面与提示支持 **简体中文（zh-CN）、English（en）、日本語（ja）**，覆盖 GUI 全部文案、CLI 帮助、Agent / Relay / MCP 启动信息、错误处理建议与诊断提示。语言按以下优先级自动选择：
+
+1. `--lang zh-CN|en|ja`（GUI / CLI / MCP / Agent / Relay 均支持）
+2. 环境变量 `OMNILINK_LANG`
+3. `~/.omnilink/settings.json` 中保存的选择（GUI 右上角语言菜单实时切换并持久化；CLI：`omnilink-cli lang en`）
+4. 系统区域设置；无法识别时回退英文
+
+新增语言只需在 `omnilink/i18n/locales/` 下添加一个定义 `NAME` 与 `MESSAGES` 的词典模块并登记到 `SUPPORTED`，测试会强制校验词典完整性。
+
+### 实用功能
+
+| 功能 | MCP 工具 | CLI | 说明 |
+|---|---|---|---|
+| 健康巡检 | `health_check` | `omnilink-cli health [--no-procs]` | CPU / 内存 / 交换 / 磁盘 / 电量 / 温度 / 运行时长与占用最高的进程，输出告警与 0–100 健康评分；Android 走 `dumpsys` |
+| 屏幕录制 | `screen_record` | `omnilink-cli record --duration 5 --fps 2 --scale 0.5 [--format gif\|mp4]` | 最长 60 秒、≤5 fps、≤150 帧，保存到 `~/.omnilink/recordings/`；GIF 内置，MP4 需 ffmpeg；返回变化帧数与首帧预览 |
+| 桌面通知 | `notify` | `omnilink-cli notify "编译完成"` | 在被控设备上弹出系统原生通知（自动消失），用于提醒现场的人 |
+| 锁定屏幕 | `lock_screen` | `omnilink-cli lock` | 锁定被控工作站（不注销、不休眠），受 `power` 权限开关控制 |
+| 剪贴板同步 | `clipboard_sync` | `omnilink-cli clip-sync <src_device> <dst_device>` | 一次调用把剪贴板文本从一台设备送到另一台，两端分别做权限检查 |
+| 跨设备文件传输 | `fs_transfer`（新增 `src_device/dst_device/direction`） | `omnilink-cli fs transfer <本地路径> --dst <远端路径> --dst-device <id> [--direction download]` | 控制端与 Agent 之间上传 / 下载，SHA-256 校验，单文件上限 12 MiB；内部原语 `fs_put/fs_fetch` 仅允许已配对 Agent 经签名 RPC 调用，不暴露给 MCP |
+| 环境诊断 | — | `omnilink-cli doctor` | 检查 Python / tkinter / OCR / mcp / adb / scrcpy / ffmpeg / iOS 工具、配置目录可写性、系统代理与 `OMNILINK_*` 开关，并给出本地化的修复建议（GUI：「环境诊断」按钮） |
+
+其它体验改进：错误结果附带本地化 `hint`（“下一步该怎么做”）；命令输出自动识别 UTF-8 / 本地代码页，中文 Windows 下 cmd 输出不再乱码；Agent RPC、配对与 Wake Relay 请求**绕过系统代理直连**（桌面代理不会截获局域网令牌）；GUI 首次启动显示三步上手引导，并提供可滚动的结果查看器。
 
 ### 平台交付形态
 
@@ -165,19 +190,19 @@ MCP 客户端配置（Claude Desktop / Codex / Cursor 等）：
 - 远端**禁止**调用控制端专属工具：`set_policy / approve_action / pause_mcp / resume_mcp / stop_mcp / reset_mcp / pair_device / register_device` 等，返回 `permission_denied`
 - 鉴权失败返回 `unauthorized`；链路优选 `USB → LAN/VPN（ts.net、100.64-127.x 等）→ P2P → Relay`
 
-## 完全控制能力（48 个 MCP 工具）
+## 完全控制能力（53 个 MCP 工具）
 
 - **发现与连接**：`list_devices`、`refresh_devices`（支持 `include_chained/max_depth` 级联发现）、`list_topology`、`device_status`、`connect`、`disconnect`、`pair_device`（传 `agent_url/pairing_token/pin` 完成配对；不传则签发本地 PIN）
-- **感知**：`capture_screen`（区域/窗口/缩放/差异帧 `diff_from`）、`list_windows`、`get_active_window`、`get_ui_tree`、`get_window_tree`、`ocr`（离线 RapidOCR，回退 Tesseract）、`get_clipboard`、`get_device_info`
-- **输入**：`click`、`double_click`、`right_click`、`move`、`drag`、`scroll`、`type_text`（Unicode / 剪贴板粘贴）、`key`、`hotkey`、`tap`、`swipe`、`set_clipboard`（文本/图片）
-- **命令与文件**：`exec_command`（argv 或 shell，白/黑名单、env 白名单、超时、进程树终止、输出截断脱敏）、`fs_list`、`fs_read`、`fs_write`、`fs_transfer`（sha256 校验）、`fs_delete`
-- **电源**：`wake`（WoL + Wake Relay + 心跳诚实确认）、`shutdown`、`reboot`、`sleep`（延迟取消句柄）
+- **感知**：`capture_screen`（区域/窗口/缩放/差异帧 `diff_from`）、`screen_record`、`list_windows`、`get_active_window`、`get_ui_tree`、`get_window_tree`、`ocr`（离线 RapidOCR，回退 Tesseract）、`get_clipboard`、`get_device_info`、`health_check`
+- **输入**：`click`、`double_click`、`right_click`、`move`、`drag`、`scroll`、`type_text`（Unicode / 剪贴板粘贴）、`key`、`hotkey`、`tap`、`swipe`、`set_clipboard`（文本/图片）、`clipboard_sync`
+- **命令与文件**：`exec_command`（argv 或 shell，白/黑名单、env 白名单、超时、进程树终止、输出截断脱敏）、`fs_list`、`fs_read`、`fs_write`、`fs_transfer`（本地或跨设备，sha256 校验）、`fs_delete`
+- **现场交互与电源**：`notify`、`lock_screen`、`wake`（WoL + Wake Relay + 心跳诚实确认）、`shutdown`、`reboot`、`sleep`（延迟取消句柄）
 - **编排**：`get_control_state`、`wait_for`、`assert`、`assert_condition`、`batch`、`cancel_task`、`audit_recent`
 - **策略与引擎**：`approve_action`、`set_policy`、`detect_engines`、`launch_engine`
 
 > `pause_mcp / resume_mcp / stop_mcp / reset_mcp` 由 GUI 直接调用共享的 `ControlState`，**不暴露给 AI 的 MCP 工具集**，避免 AI 自我恢复被人工终止的控制。`get_control_state` 在被暂停/终止后仍可读取，便于客户端解释失败原因。
 
-所有工具统一返回 `{ok, device_id, action, result, evidence, audit_id, policy, duration_ms}`，错误为 `{ok:false, error:{code, message, retryable, requires_approval}}`（`device_offline / unsupported / permission_denied / approval_required / timeout / uip_blocked / ambiguous_device / policy_denied` 等）。
+所有工具统一返回 `{ok, device_id, action, result, evidence, audit_id, policy, duration_ms}`，错误为 `{ok:false, error:{code, message, retryable, requires_approval, hint}}`（`device_offline / unsupported / permission_denied / approval_required / timeout / uip_blocked / ambiguous_device / policy_denied` 等；`hint` 为当前语言的下一步建议）。
 
 ## 策略配置
 
@@ -189,6 +214,8 @@ MCP 客户端配置（Claude Desktop / Codex / Cursor 等）：
 
 - 显式 `capabilities.<tool>: allow` 优先于 `autonomous` 命令白名单，但**永不超过** `exec_deny_patterns`、只读策略与设备能力/权限检查
 - `fs_delete` 默认禁用，`fs_delete_mode: approval` 后才走人工审批；另对用户主目录/桌面/下载/文档根目录做额外保护
+- `fs_*` 工具对凭据目录（`.ssh / .gnupg / .omnilink / .aws / .kube / .docker`，任意位置）与用户主目录下的 shell 启动文件、`.gitconfig / .netrc` 一律拒绝读写，即使未配置 `fs_roots`
+- Agent 的 `/health` 未签名时只返回配对所需的 `device_id / public_key`；主机信息、策略与权限仅在签名请求下返回；MCP 启动时默认不再把人类审批令牌打印到 stderr（需 `--show-token`）
 
 ## 集成的开源引擎
 
@@ -235,9 +262,9 @@ MCP 客户端配置（Claude Desktop / Codex / Cursor 等）：
 
 ```bash
 python -m pytest tests -q
-# 65 passed: 核心策略 / 全部能力 / YAML 策略与设备身份 / 跨设备 Agent RPC /
+# 116 passed: 核心策略 / 全部能力 / YAML 策略与设备身份 / 跨设备 Agent RPC /
 # 链式管理与多跳路由 / MRTR+HMAC / Wake Relay / ADB 与 CoreDevice 适配 / HTTP 安全基线 /
-# CLI 冒烟 / MCP stdio e2e / 安全加固回归 / GUI 交互冒烟
+# CLI 冒烟 / MCP stdio e2e / 安全加固回归（三轮）/ GUI 交互 / 新功能 / 多语言
 ```
 
 ## 许可证

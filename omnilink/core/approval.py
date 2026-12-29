@@ -14,6 +14,8 @@ import secrets
 import time
 from typing import Any
 
+from .errors import constant_time_eq
+
 
 def _b64u(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
@@ -54,7 +56,7 @@ class ApprovalState:
         if not state or "." not in state or state in self._used:
             return None
         payload, sig = state.rsplit(".", 1)
-        if not hmac.compare_digest(sig, _sign(self.secret, payload)):
+        if not constant_time_eq(sig, _sign(self.secret, payload)):
             return None
         try:
             body = json.loads(_b64u_decode(payload).decode("utf-8"))
