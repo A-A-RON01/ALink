@@ -28,10 +28,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--policy-file", default=None)
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    d = sub.add_parser("devices", help="list devices")
+    d = sub.add_parser("devices", help="list devices (including chained downstream devices on --refresh)")
     d.add_argument("--refresh", action="store_true")
+    d.add_argument("--no-chain", action="store_true", help="do not cascade discovery through agents")
+    d.add_argument("--max-depth", type=int, default=3, help="maximum agent hops for chained discovery")
     d.add_argument("--filter")
     d.add_argument("--include-offline", action="store_true", default=True)
+
+    sub.add_parser("topology", help="show the controller -> agent -> downstream device tree")
 
     c = sub.add_parser("connect", help="open a session")
     c.add_argument("device_id")
@@ -175,8 +179,13 @@ def main(argv: list[str] | None = None) -> None:
     cmd = args.cmd
 
     if cmd == "devices":
-        res = kernel.refresh_devices() if args.refresh else kernel.list_devices(args.filter)
+        if args.refresh:
+            res = kernel.refresh_devices(include_chained=not args.no_chain, max_depth=args.max_depth)
+        else:
+            res = kernel.list_devices(args.filter)
         return _print({"ok": True, "devices": res})
+    if cmd == "topology":
+        return _print(kernel.list_topology())
     if cmd == "connect":
         return _print(kernel.connect(args.device_id, args.prefer_link))
     if cmd == "pair":

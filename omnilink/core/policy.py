@@ -18,6 +18,7 @@ from .models import CapabilityPermissions, PolicyLevel, Risk
 TOOL_RISK: dict[str, Risk] = {
     "list_devices": Risk.READ,
     "refresh_devices": Risk.READ,
+    "list_topology": Risk.READ,
     "device_status": Risk.READ,
     "detect_engines": Risk.READ,
     "capture_screen": Risk.READ,

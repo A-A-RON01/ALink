@@ -161,9 +161,9 @@ $env:OMNILINK_RELAY_TOKEN = "relay-secret"; .\dist\omnilink-wake-relay.exe
 - 远端**禁止**调用控制端专属工具：`set_policy / approve_action / pause_mcp / resume_mcp / stop_mcp / reset_mcp / pair_device / register_device` 等，返回 `permission_denied`
 - 鉴权失败返回 `unauthorized`；链路优选 `USB → LAN/VPN（ts.net、100.64-127.x 等）→ P2P → Relay`
 
-## 完全控制能力（47 个 MCP 工具）
+## 完全控制能力（48 个 MCP 工具）
 
-- **发现与连接**：`list_devices`、`refresh_devices`、`device_status`、`connect`、`disconnect`、`pair_device`（传 `agent_url/pairing_token/pin` 完成配对；不传则签发本地 PIN）
+- **发现与连接**：`list_devices`、`refresh_devices`（支持 `include_chained/max_depth` 级联发现）、`list_topology`、`device_status`、`connect`、`disconnect`、`pair_device`（传 `agent_url/pairing_token/pin` 完成配对；不传则签发本地 PIN）
 - **感知**：`capture_screen`（区域/窗口/缩放/差异帧 `diff_from`）、`list_windows`、`get_active_window`、`get_ui_tree`、`get_window_tree`、`ocr`（离线 RapidOCR，回退 Tesseract）、`get_clipboard`、`get_device_info`
 - **输入**：`click`、`double_click`、`right_click`、`move`、`drag`、`scroll`、`type_text`（Unicode / 剪贴板粘贴）、`key`、`hotkey`、`tap`、`swipe`、`set_clipboard`（文本/图片）
 - **命令与文件**：`exec_command`（argv 或 shell，白/黑名单、env 白名单、超时、进程树终止、输出截断脱敏）、`fs_list`、`fs_read`、`fs_write`、`fs_transfer`（sha256 校验）、`fs_delete`
@@ -204,6 +204,20 @@ $env:OMNILINK_RELAY_TOKEN = "relay-secret"; .\dist\omnilink-wake-relay.exe
 - **PC↔手机**：Android 走 ADB/scrcpy；iPhone 17.4+ 走 usbmuxd/CoreDevice
 - 上述网卡类链路统一通过 `refresh_devices()` 的 UDP 广播发现（端口 `21120/UDP`），复用同一套 LAN 协议栈
 
+## 链式管理（多跳控制：电脑 → 被控电脑 → 其手机 / 下游 Agent）
+
+主控端不仅可以控制直接配对的电脑，还能控制**被控电脑上连接的手机**，或继续控制被控电脑下游的其它电脑，形成任意层级的链式管理（默认自动发现深度 3，硬上限 4 跳）：
+
+- **级联发现**：`refresh_devices`（CLI：`omnilink-cli devices --refresh`，可加 `--no-chain`/`--max-depth N`）会请每个直接 Agent 先刷新本机 LAN/USB 设备，再递归同步其下游设备；设备以路径 ID 出现在列表中，例如：
+  - `dev-B`：被控电脑 B 本身
+  - `dev-B/android-<serial>`：B 的 USB 安卓手机
+  - `dev-C` 为 B 的下游 Agent 时：`dev-B/dev-C`、`dev-B/dev-C/android-<serial>`
+- **层级字段**：`list_devices` 中下游设备带 `parent_id`（紧邻上游的完整 ID）与 `chained: true`；`list_topology`（CLI：`omnilink-cli topology`）返回树形结构；GUI 设备列表用缩进 `↳` 展示层级。下游设备条目是**临时镜像**（不落盘，不保存下游 Agent 的凭据），由上游 Agent 拥有发现权，重新刷新会增删对齐
+- **透明控制**：对任意链式设备直接用完整 `device_id` 调用全部工具（截图、点击、输入、ADB/CoreDevice 工具、`device_status` 等），主控端按路径 `A → B → C → 手机` 逐跳转发；`device_status` 也支持递归获取下游真实信息
+- **安全**：每一跳都会执行本机日志、自己的策略与权限（如 B 设为 `readonly` 时，即使主控端允许，对 B 手机的点击也会被 B 拒绝为 `policy_denied`）；下游 Agent 的 `agent_url`/令牌不会暴露或复制到主控端，下游调用只能经已配对的上游转发；远端调用方在任意一跳都无法调用 `pair_device / set_policy / register_device / launch_engine` 等控制端专属工具（返回 `permission_denied`）；单条路径超过 6 段返回 `chain_too_deep`，上游缺失返回 `chain_broken`，同步有 256 台子设备上限并针对自引用/环做了防护
+- **配置下游**：链式配对关系由中间电脑本地持有（例如在 B 上运行 Agent 并用 `omnilink-cli pair` 配对 C，或接入 B 的 USB 手机）；主控端 A 只需 `refresh_devices` 即可看到整条链
+- 协议：Agent `/rpc` 请求可选携带 `device_id`（缺省为本机），保持对旧版控制端完全兼容
+
 ## 安全边界
 
 - 默认 `supervised`，命令/文件写/电源必须人工审批；`fs_delete` 默认禁用；MCP 默认关闭
@@ -217,8 +231,8 @@ $env:OMNILINK_RELAY_TOKEN = "relay-secret"; .\dist\omnilink-wake-relay.exe
 
 ```bash
 python -m pytest tests -q
-# 43 passed: 核心策略 / 全部能力 / YAML 策略与设备身份 / 跨设备 Agent RPC /
-# MRTR+HMAC / Wake Relay / ADB 与 CoreDevice 适配 / HTTP 安全基线 / CLI 冒烟 / MCP stdio e2e
+# 47 passed: 核心策略 / 全部能力 / YAML 策略与设备身份 / 跨设备 Agent RPC /
+# 链式管理与多跳路由 / MRTR+HMAC / Wake Relay / ADB 与 CoreDevice 适配 / HTTP 安全基线 / CLI 冒烟 / MCP stdio e2e
 ```
 
 ## 许可证

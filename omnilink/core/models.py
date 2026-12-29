@@ -79,6 +79,7 @@ class Device:
     public_key: str | None = None
     latency_ms: float | None = None
     battery: int | None = None
+    parent_id: str | None = None       # upstream device id when this device is reached through an agent chain
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
@@ -97,6 +98,8 @@ class Device:
             "latency_ms": self.latency_ms,
             "battery": self.battery,
             "public_key": self.public_key,
+            "parent_id": self.parent_id,
+            "chained": self.parent_id is not None,
         }
 
 

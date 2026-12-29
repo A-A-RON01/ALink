@@ -80,7 +80,10 @@ def create_server(
         "OmniLink universal device control. Use list_devices/device_status/connect first, "
         "then pass device_id to every tool. Perception (capture_screen, get_ui_tree, ocr, list_windows) "
         "and input (click, type_text, key, hotkey) are allowed by default. Destructive operations use "
-        "MCP MRTR elicitation/create (resultType=input_required) or human-token approve_action."
+        "MCP MRTR elicitation/create (result_type=input_required) or human-token approve_action. "
+        "Chained devices behind an agent (e.g. a phone attached to a controlled PC) appear via "
+        "refresh_devices/list_topology with hierarchical ids like '<agent_id>/<child_id>'; pass that "
+        "full id as device_id and the call is routed through each hop with per-hop policy."
     ))
 
     def _supports_form_elicitation(ctx: Any) -> bool:
@@ -168,9 +171,16 @@ def create_server(
         return await _invoke("list_devices", None, {"filter": filter, "include_offline": include_offline}, ctx)
 
     @mcp.tool()
-    async def refresh_devices(timeout_ms: int = 1500, include_offline: bool = True, ctx: Context = None) -> dict[str, Any]:
-        """Broadcast discovery on LAN / TB4 / USB4 / RNDIS and detect USB phones."""
-        return await _invoke("refresh_devices", None, {"timeout_ms": timeout_ms, "include_offline": include_offline}, ctx)
+    async def refresh_devices(timeout_ms: int = 1500, include_offline: bool = True,
+                              include_chained: bool = True, max_depth: int = 3, ctx: Context = None) -> dict[str, Any]:
+        """Broadcast discovery on LAN / TB4 / USB4 / RNDIS, detect USB phones and cascade discovery through paired agents."""
+        return await _invoke("refresh_devices", None, {"timeout_ms": timeout_ms, "include_offline": include_offline,
+                                                       "include_chained": include_chained, "max_depth": max_depth}, ctx)
+
+    @mcp.tool()
+    async def list_topology(ctx: Context = None) -> dict[str, Any]:
+        """Show the chained device hierarchy: controller -> agents -> attached phones / downstream agents."""
+        return await _invoke("list_topology", None, {}, ctx)
 
     @mcp.tool()
     async def device_status(device_id: str | None = None, ctx: Context = None) -> dict[str, Any]:

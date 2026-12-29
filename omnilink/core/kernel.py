@@ -22,7 +22,8 @@ from .approval import ApprovalState
 from .audit import AuditLog, new_audit_id, redact_value
 from .control_state import ControlState
 from .models import (
-    AuditRecord, CapabilitySet, Device, PolicyLevel, Risk, Session, TaskRecord, utc_now,
+    AuditRecord, CapabilityPermissions, CapabilitySet, Device, PolicyLevel, Risk, Session,
+    TaskRecord, utc_now,
 )
 from .policy import (
     PolicyConfig, PolicyEngine, TOOL_CAPABILITY, TOOL_PERMISSION, TOOL_RISK, action_signature,
@@ -31,12 +32,15 @@ from .policy import (
 POWER_TOOLS = {"wake", "shutdown", "reboot", "sleep"}
 # Controller-side orchestration must always run on the caller's kernel, never forwarded.
 CONTROLLER_ONLY = {
-    "list_devices", "refresh_devices", "device_status", "connect", "disconnect",
+    "list_devices", "refresh_devices", "list_topology", "device_status", "connect", "disconnect",
     "set_policy", "pair_device", "register_device", "detect_engines", "launch_engine",
     "audit_recent", "get_control_state", "pause_mcp", "resume_mcp", "stop_mcp", "reset_mcp",
     "approve_action", "cancel_task",
 }
 REGISTRY_FILE = Path(os.environ.get("OMNILINK_DEVICE_REGISTRY") or (Path.home() / ".omnilink" / "devices.json"))
+MAX_CHAIN_DEPTH = 4      # maximum number of agent hops auto-discovered by refresh
+MAX_CHAIN_HOPS = 6       # hard cap for a single hierarchical device_id path
+MAX_CHAIN_DEVICES = 256  # per-gateway cap on mirrored downstream devices
 
 
 def error_result(code: str, message: str, **extra: Any) -> dict[str, Any]:
@@ -79,6 +83,8 @@ class CapabilityKernel:
         self.sessions: dict[str, Session] = {}
         self.tasks: dict[str, TaskRecord] = {}
         self.default_device: str | None = None
+        # Set by the agent runtime so chain discovery can avoid registering itself via a peer.
+        self.self_identity_id: str | None = None
         self._cancel_events: dict[str, threading.Event] = {}
         self._semaphore = threading.BoundedSemaphore(max(1, cfg.max_concurrent_calls))
         self._register_local()
@@ -112,6 +118,7 @@ class CapabilityKernel:
                     agent_url=item.get("agent_url"), agent_token=item.get("agent_token"),
                     public_key=item.get("public_key"),
                     engine=item.get("engine", "omnilink-agent"),
+                    parent_id=item.get("parent_id"),
                     metadata=item.get("metadata", {}),
                 )
                 self.devices[dev.id] = dev
@@ -126,41 +133,201 @@ class CapabilityKernel:
             mac=device.get("mac"), online=device.get("online", True),
             agent_url=device.get("agent_url"), agent_token=device.get("agent_token"),
             public_key=device.get("public_key"), engine=device.get("engine", "omnilink-agent"),
+            parent_id=device.get("parent_id"),
             metadata=device.get("metadata", {}),
         )
         self.devices[dev.id] = dev
         if persist:
             keep = [
                 {k: v for k, v in d.as_dict().items() if k in (
-                    "id", "name", "os", "link", "address", "mac", "online", "agent_url", "public_key")}
+                    "id", "name", "os", "link", "address", "mac", "online", "agent_url", "public_key", "parent_id")}
                 | {"agent_token": d.agent_token, "metadata": d.metadata}
-                for d in self.devices.values() if d.link != LinkKind.LOCAL and d.agent_url
+                for d in self.devices.values()
+                if d.link != LinkKind.LOCAL and d.agent_url and not d.parent_id
             ]
             REGISTRY_FILE.parent.mkdir(parents=True, exist_ok=True)
             REGISTRY_FILE.write_text(json.dumps(keep, ensure_ascii=False, indent=2), encoding="utf-8")
         return dev
 
-    def refresh_devices(self, timeout_ms: int = 1500, include_offline: bool = True) -> list[dict[str, Any]]:
-        """Discover LAN peers and USB-connected phones; returns merged device list."""
+    @property
+    def local_device_id(self) -> str:
+        for dev in self.devices.values():
+            if dev.link.value == "local":
+                return dev.id
+        return next(iter(self.devices))
+
+    def refresh_devices(
+        self, timeout_ms: int = 1500, include_offline: bool = True,
+        include_chained: bool = True, max_depth: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Discover LAN peers, USB phones and (optionally) chained devices behind agents."""
         for peer in discovery.discover_lan(timeout_ms):
             self.register_device(peer, persist=False)
         for phone in discovery.discover_usb_phones():
             self.register_device(phone, persist=False)
+        if include_chained:
+            self.sync_chained_devices(max_depth=max_depth, timeout_ms=timeout_ms,
+                                      include_offline=include_offline)
         return self.list_devices(include_offline=include_offline)
+
+    def sync_chained_devices(
+        self, max_depth: int = 3, timeout_ms: int = 800, include_offline: bool = True,
+    ) -> dict[str, Any]:
+        """Ask each directly paired agent to refresh, then mirror its downstream devices.
+
+        Downstream devices are namespaced as ``<agent_id>/<remote_device_id>`` (recursively),
+        carry ``parent_id`` and are intentionally ephemeral: the gateway agent owns their
+        discovery and credentials, so re-running refresh reconciles additions/removals.
+        """
+        from ..transport.link import execute_on_agent
+
+        max_depth = max(1, min(int(max_depth), MAX_CHAIN_DEPTH))
+        summary: dict[str, Any] = {"ok": True, "roots": 0, "devices": 0, "offline_roots": []}
+        roots = [
+            d for d in list(self.devices.values())
+            if d.agent_url and not d.parent_id and "/" not in d.id
+            and d.id != self.self_identity_id and not d.metadata.get("chained")
+        ]
+        rpc_timeout = max(3.0, min(15.0, timeout_ms / 1000.0 * max_depth + 2.0))
+        for root in roots:
+            args = {
+                "timeout_ms": max(50, min(int(timeout_ms), 2000)),
+                "include_offline": bool(include_offline),
+                "include_chained": max_depth > 1,
+                "max_depth": max_depth - 1,
+            }
+            res = execute_on_agent(root, "refresh_devices", args, timeout=rpc_timeout)
+            if not (isinstance(res, dict) and res.get("ok") and isinstance(res.get("devices"), list)):
+                # Compatibility fallback for agents that only support list_devices.
+                fallback = execute_on_agent(root, "list_devices", {"include_offline": include_offline},
+                                            timeout=rpc_timeout)
+                if isinstance(fallback, dict) and fallback.get("ok") and isinstance(fallback.get("devices"), list):
+                    res = fallback
+                else:
+                    code = ((res or {}).get("error") or {}).get("code") if isinstance(res, dict) else None
+                    if code == "device_offline":
+                        root.online = False
+                    self._mark_chain_offline(root.id)
+                    summary["offline_roots"].append(root.id)
+                    continue
+            summary["roots"] += 1
+            summary["devices"] += self._merge_chained_devices(root, res["devices"])
+        return summary
+
+    def _mark_chain_offline(self, root_id: str) -> None:
+        for dev in self.devices.values():
+            if dev.id.startswith(root_id + "/"):
+                dev.online = False
+
+    def _merge_chained_devices(self, root: Device, items: list[Any]) -> int:
+        from .models import LinkKind
+
+        prefix = root.id + "/"
+        seen: set[str] = set()
+        for raw in items:
+            if len(seen) >= MAX_CHAIN_DEVICES:
+                break
+            if not isinstance(raw, dict):
+                continue
+            remote_id = str(raw.get("id") or "").strip()
+            if not remote_id or remote_id.startswith("/") or remote_id.endswith("/"):
+                continue
+            parts = remote_id.split("/")
+            if any(not part or part in (".", "..") for part in parts):
+                continue
+            if raw.get("link") == "local":
+                continue  # the gateway host itself is already represented by `root`
+            if self.self_identity_id and (
+                remote_id == self.self_identity_id or remote_id.startswith(self.self_identity_id + "/")
+            ):
+                continue  # cycle guard: never register ourselves below a peer
+            full_id = prefix + remote_id
+            full_parts = full_id.split("/")
+            if len(full_parts) - 1 > MAX_CHAIN_HOPS:
+                continue
+            if root.id in full_parts[1:]:
+                continue  # loop back to the gateway
+            try:
+                link = LinkKind(str(raw.get("link") or "lan"))
+            except ValueError:
+                link = LinkKind.LAN
+            if link == LinkKind.LOCAL:
+                continue
+            capabilities = CapabilitySet(**{
+                k: bool(v) for k, v in (raw.get("capabilities") or {}).items()
+                if k in CapabilitySet().as_dict()
+            })
+            permissions = CapabilityPermissions(**{
+                k: bool(v) for k, v in (raw.get("permissions") or {}).items()
+                if k in CapabilityPermissions().as_dict()
+            })
+            seen.add(full_id)
+            self.devices[full_id] = Device(
+                id=full_id, name=str(raw.get("name") or remote_id), os=str(raw.get("os") or "unknown"),
+                link=link, address=str(raw.get("address") or ""), mac=raw.get("mac"),
+                online=bool(raw.get("online", True)), capabilities=capabilities, permissions=permissions,
+                engine=str(raw.get("engine") or "native"), agent_url=None, agent_token=None,
+                public_key=raw.get("public_key"), latency_ms=raw.get("latency_ms"),
+                battery=raw.get("battery"), parent_id="/".join(full_parts[:-1]),
+                metadata={"chained": True, "chain_root": root.id, "remote_device_id": remote_id,
+                          "chain_path": full_parts},
+            )
+        for device_id in [d for d in self.devices if d.startswith(prefix) and d not in seen]:
+            self.devices.pop(device_id, None)
+        return len(seen)
 
     def list_devices(self, filter: str | None = None, include_offline: bool = True) -> list[dict[str, Any]]:
         items = [d.as_dict() for d in self.devices.values() if include_offline or d.online]
         if filter:
             needle = filter.lower()
-            items = [d for d in items if needle in (d["id"] + " " + d["name"] + " " + d["os"] + " " + d["link"]).lower()]
+            items = [
+                d for d in items
+                if needle in " ".join(str(d.get(k) or "") for k in ("id", "name", "os", "link", "parent_id")).lower()
+            ]
         return items
+
+    def list_topology(self) -> dict[str, Any]:
+        """Return the controller -> agents -> attached/chained devices hierarchy as a tree."""
+        ids = set(self.devices)
+        children: dict[str | None, list[Device]] = {}
+        roots: list[Device] = []
+        for dev in self.devices.values():
+            parent = dev.parent_id if dev.parent_id in ids and dev.parent_id != dev.id else None
+            if parent is None:
+                roots.append(dev)
+            else:
+                children.setdefault(parent, []).append(dev)
+        visited: set[str] = set()
+
+        def build(dev: Device, ancestors: set[str]) -> dict[str, Any]:
+            visited.add(dev.id)
+            if dev.id in ancestors:
+                return {"id": dev.id, "name": dev.name, "os": dev.os, "link": dev.link.value,
+                        "online": dev.online, "parent_id": dev.parent_id,
+                        "depth": max(0, dev.id.count("/")), "cycle": True, "children": []}
+            next_ancestors = ancestors | {dev.id}
+            return {
+                "id": dev.id, "name": dev.name, "os": dev.os, "link": dev.link.value,
+                "online": dev.online, "parent_id": dev.parent_id,
+                "depth": max(0, dev.id.count("/")),
+                "children": [build(c, next_ancestors) for c in children.get(dev.id, [])],
+            }
+
+        roots_out = [build(d, set()) for d in roots]
+        for dev in self.devices.values():
+            if dev.id not in visited:
+                roots_out.append(build(dev, set()))
+        return {
+            "ok": True, "roots": roots_out, "device_count": len(self.devices),
+            "chained_count": sum(1 for d in self.devices.values() if d.parent_id),
+        }
 
     def device_status(self, device_id: str | None = None) -> dict[str, Any]:
         dev = self._resolve_device(device_id, write=False)
         if isinstance(dev, dict):
             return dev
         host_info: dict[str, Any] = {}
-        if dev.link.value == "local" or not dev.agent_url:
+        if dev.link.value == "local":
             import psutil
             battery = psutil.sensors_battery()
             host_info = {
@@ -170,7 +337,26 @@ class CapabilityKernel:
                 "memory_percent": psutil.virtual_memory().percent,
                 "battery": int(battery.percent) if battery else None,
             }
-        else:
+        elif dev.parent_id or ("/" in dev.id and not dev.agent_url):
+            route = self._chained_route(dev)
+            if isinstance(route, dict):
+                return route
+            upstream, inner = route
+            from ..transport.link import execute_on_agent
+            res = execute_on_agent(upstream, "device_status", {}, target_device_id=inner)
+            if not isinstance(res, dict) or not res.get("ok"):
+                if isinstance(res, dict):
+                    return res
+                return error_result("device_offline", f"chain gateway {upstream.id} unreachable")
+            dev.online = bool((res.get("device") or {}).get("online", True))
+            if isinstance(res.get("device"), dict):
+                res["device"]["id"] = dev.id
+                res["device"]["parent_id"] = dev.parent_id
+            res["device_id"] = dev.id
+            res["active_sessions"] = [s.as_dict() for s in self.sessions.values()
+                                      if s.device_id == dev.id and s.status == "active"]
+            return res
+        elif dev.agent_url:
             from ..transport.link import probe_agent
             probe = probe_agent(dev)
             dev.latency_ms = probe.get("latency_ms")
@@ -178,6 +364,20 @@ class CapabilityKernel:
             host_info = probe.get("host", {})
             if probe.get("battery") is not None:
                 dev.battery = probe["battery"]
+        else:
+            # Directly attached USB phone (ADB / CoreDevice) without an HTTP agent.
+            info: dict[str, Any] = {}
+            try:
+                info = self._execute("get_device_info", dev, {})
+            except Exception as exc:  # keep status useful even when the phone bridge fails
+                info = {"ok": False, "error": {"code": type(exc).__name__, "message": str(exc)}}
+            if info.get("ok"):
+                dev.online = True
+                host_info = {k: v for k, v in info.items() if k not in (
+                    "ok", "action", "device_id", "audit_id", "policy", "duration_ms", "result")}
+            else:
+                dev.online = False
+                host_info = {"error": info.get("error")}
         return {
             "ok": True, "device": dev.as_dict(), "host": host_info,
             "policy": self.policy.config.level.value,
@@ -190,6 +390,10 @@ class CapabilityKernel:
         dev = self.devices.get(device_id)
         if not dev:
             return error_result("device_not_found", f"unknown device_id: {device_id}")
+        if dev.parent_id or ("/" in dev.id and not dev.agent_url):
+            route = self._chained_route(dev)
+            if isinstance(route, dict):
+                return route
         from ..transport.link import choose_link, probe_agent
         link = choose_link(dev, prefer_link)
         if link is None:
@@ -257,6 +461,18 @@ class CapabilityKernel:
         if write and len(self.devices) > 1:
             return error_result("ambiguous_device", "multiple devices known; specify device_id explicitly")
         return next(iter(self.devices.values()))
+
+    def _chained_route(self, dev: Device) -> tuple[Device, str] | dict[str, Any]:
+        """Resolve a hierarchical target id to (first-hop direct agent, downstream device_id)."""
+        parts = [p for p in dev.id.split("/") if p]
+        if len(parts) < 2:
+            return error_result("chain_broken", f"device {dev.id} is not a chained device")
+        if len(parts) - 1 > MAX_CHAIN_HOPS:
+            return error_result("chain_too_deep", f"chain depth exceeds {MAX_CHAIN_HOPS} hops")
+        root = self.devices.get(parts[0])
+        if root is None or root is dev or root.parent_id or not root.agent_url:
+            return error_result("chain_broken", f"upstream gateway agent for {dev.id} is not registered")
+        return root, "/".join(parts[1:])
 
     # ------------------------------------------------------------------
     # Unified call pipeline
@@ -375,6 +591,14 @@ class CapabilityKernel:
         """Route to remote agent / USB phone engine or local kernel."""
         if tool in CONTROLLER_ONLY or dev.link.value == "local":
             return self._dispatch(tool, dev, args)
+        if dev.parent_id or ("/" in dev.id and not dev.agent_url):
+            # Chained device: forward to the first-hop agent with the remaining device path.
+            route = self._chained_route(dev)
+            if isinstance(route, dict):
+                return route
+            upstream, inner = route
+            from ..transport.link import execute_on_agent
+            return execute_on_agent(upstream, tool, args, target_device_id=inner)
         if dev.link.value == "usb_adb":
             from ..transport.android_adb import execute_adb_tool
             return execute_adb_tool(dev, tool, args)
@@ -394,7 +618,14 @@ class CapabilityKernel:
         if tool == "list_devices":
             return {"ok": True, "devices": self.list_devices(args.get("filter"), args.get("include_offline", True))}
         if tool == "refresh_devices":
-            return {"ok": True, "devices": self.refresh_devices(args.get("timeout_ms", 1500), args.get("include_offline", True))}
+            return {"ok": True, "devices": self.refresh_devices(
+                timeout_ms=args.get("timeout_ms", 1500),
+                include_offline=args.get("include_offline", True),
+                include_chained=args.get("include_chained", True),
+                max_depth=args.get("max_depth", 3),
+            )}
+        if tool == "list_topology":
+            return self.list_topology()
         if tool == "connect":
             return self.connect(args.get("device_id") or (dev.id if dev else ""), args.get("prefer_link"))
         if tool == "disconnect":

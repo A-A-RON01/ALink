@@ -178,8 +178,12 @@ class OmniLinkGUI:
         devices = res.get("devices", [])
         self.dev_list.delete(0, "end")
         for d in devices:
-            self.dev_list.insert("end", f"{d['name']} [{d['os']}/{d['link']}]")
-        self._say(f"发现 {len(devices)} 台设备")
+            depth = str(d.get("id", "")).count("/")
+            prefix = "    " * depth + ("↳ " if depth else "")
+            self.dev_list.insert("end", f"{prefix}{d['name']} [{d['os']}/{d['link']}]")
+        self._say(f"发现 {len(devices)} 台设备" + (
+            f"（其中 {sum(1 for d in devices if d.get('parent_id'))} 台链式下游设备）"
+            if any(d.get("parent_id") for d in devices) else ""))
 
     def on_select_device(self, _event: Any = None) -> None:
         sel = self.dev_list.curselection()
@@ -194,6 +198,7 @@ class OmniLinkGUI:
             detail = json.dumps({
                 "id": dev["id"], "os": dev["os"], "link": dev["link"], "address": dev["address"],
                 "mac": dev["mac"], "engine": dev["engine"], "latency_ms": dev.get("latency_ms"),
+                "parent_id": dev.get("parent_id"), "chained": dev.get("chained", False),
                 "capabilities": dev["capabilities"], "permissions": dev["permissions"],
             }, ensure_ascii=False, indent=2)
             self.dev_detail.delete("1.0", "end")

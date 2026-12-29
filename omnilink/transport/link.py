@@ -73,14 +73,24 @@ def probe_agent(dev: Device, timeout_sec: float = 2.0) -> dict[str, Any]:
         return {"ok": False, "error": {"code": "device_offline", "message": str(exc)}, "latency_ms": None}
 
 
-def execute_on_agent(dev: Device, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Forward a tool call to the remote agent over LAN/VPN/P2P/Relay."""
+def execute_on_agent(
+    dev: Device, tool: str, arguments: dict[str, Any],
+    target_device_id: str | None = None, timeout: float = 130,
+) -> dict[str, Any]:
+    """Forward a tool call to the remote agent over LAN/VPN/P2P/Relay.
+
+    `target_device_id` addresses a downstream device known to that agent
+    (e.g. a USB phone or another chained agent); omitted/None targets the agent host itself.
+    """
     if not dev.agent_url:
         return {"ok": False, "error": {"code": "no_agent", "message": "device has no agent_url"}}
-    body = json.dumps({"tool": tool, "arguments": arguments}, ensure_ascii=False).encode("utf-8")
+    payload: dict[str, Any] = {"tool": tool, "arguments": arguments}
+    if target_device_id:
+        payload["device_id"] = target_device_id
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(dev.agent_url.rstrip("/") + "/rpc", data=body, headers=_auth_headers(dev, body))
     try:
-        with urllib.request.urlopen(req, timeout=130) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:

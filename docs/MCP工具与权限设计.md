@@ -53,10 +53,14 @@
 
 | 工具 | 关键参数 | 返回 | 注解 |
 |---|---|---|---|
-| `list_devices` | `filter`、`include_offline` | 设备数组：`id/name/os/link/online/capabilities` | readOnly |
-| `device_status` | `device_id` | 链路、延迟、电量、CPU/内存、当前权限、能力集 | readOnly |
+| `list_devices` | `filter`、`include_offline` | 设备数组：`id/name/os/link/online/capabilities`；链式下游带 `parent_id`/`chained` | readOnly |
+| `refresh_devices` | `timeout_ms`、`include_offline`、`include_chained`、`max_depth` | 本机发现 + 级联刷新直接 Agent 及下游设备（深度默认 3、硬上限 4 跳） | readOnly |
+| `list_topology` | — | 树形层级：主控端 → 直接 Agent → 其连接/下游的电脑与手机 | readOnly |
+| `device_status` | `device_id` | 链路、延迟、电量、CPU/内存、当前权限、能力集（链式设备递归获取真实信息） | readOnly |
 | `connect` | `device_id`、`prefer_link` | 会话句柄、实际链路、权限协商结果 | 非破坏 |
 | `disconnect` | `session_id` | 断开结果 | 非破坏 |
+
+**链式设备约定**：下游设备 ID 采用层级路径 `<agent_id>/<remote_device_id>`（可继续递归，如 `dev-B/dev-C/android-<serial>`）。调用任意工具时传完整 `device_id`，主控内核只把后半段路径交给第一跳已配对 Agent，再由其本机内核按同样规则逐跳转发；每一跳独立执行本机策略/能力检查与审计，远端的 `agent_url` 与令牌不会复制到上游。链式设备不持久化，重新 `refresh_devices` 会按上游报告增删；上游缺失返回 `chain_broken`，超过 6 段返回 `chain_too_deep`。
 
 ### 2.2 感知（让 AI 看得见、读得懂）
 

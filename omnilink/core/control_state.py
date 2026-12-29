@@ -31,9 +31,32 @@ class ControlState:
 
     def _write(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.path)
+        payload = json.dumps(data, ensure_ascii=False)
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        # On Windows a concurrent GUI/MCP read or antivirus scan can briefly lock the
+        # target file; atomic replace then fails with WinError 5. Retry briefly and
+        # fall back to an in-place write rather than breaking the tool call.
+        for attempt in range(10):
+            try:
+                os.replace(tmp, self.path)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    break
+                time.sleep(0.02)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        for attempt in range(5):
+            try:
+                self.path.write_text(payload, encoding="utf-8")
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:

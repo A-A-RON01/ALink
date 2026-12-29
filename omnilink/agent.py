@@ -57,6 +57,8 @@ class AgentState:
             audit=AuditLog(cfg.audit_log_file, cfg.power_audit_log_file, cfg.retention_days, redact=cfg.redact),
             control_state=ControlState(Path.home() / ".omnilink" / "agent_control_state.json"),
         )
+        self.local_device_id = self.kernel.local_device_id
+        self.kernel.self_identity_id = self.identity.device_id
         self.channel_token = self._load_channel_token(token)
         self._auth_lock = threading.Lock()
         self._seen_nonces: dict[str, float] = {}
@@ -176,12 +178,24 @@ def make_handler(state: AgentState) -> type[BaseHTTPRequestHandler]:
                 return self._json(401, {"ok": False, "error": {"code": "unauthorized", "message": "pairing token required"}})
             try:
                 data = json.loads(body.decode("utf-8"))
+                if not isinstance(data, dict):
+                    return self._json(400, {"ok": False, "error": {"code": "bad_request", "message": "body must be a JSON object"}})
                 tool = str(data.get("tool", ""))
                 arguments = data.get("arguments") or {}
+                if not isinstance(arguments, dict):
+                    return self._json(400, {"ok": False, "error": {"code": "bad_request", "message": "arguments must be an object"}})
                 if tool in REMOTE_FORBIDDEN:
                     return self._json(403, {"ok": False, "error": {"code": "permission_denied",
                                             "message": f"remote callers cannot invoke {tool}"}})
-                result = state.kernel.call(tool, None, arguments, agent="paired-controller")
+                requested = data.get("device_id")
+                if requested is None or requested == "":
+                    target = state.local_device_id
+                elif isinstance(requested, str) and len(requested) <= 512:
+                    target = requested
+                else:
+                    return self._json(400, {"ok": False, "error": {"code": "bad_request",
+                                                                    "message": "device_id must be a short string"}})
+                result = state.kernel.call(tool, target, arguments, agent="paired-controller")
                 return self._json(200, result)
             except (ValueError, UnicodeDecodeError) as exc:
                 return self._json(400, {"ok": False, "error": {"code": "bad_request", "message": str(exc)}})
